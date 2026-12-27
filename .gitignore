@@ -1,0 +1,11 @@
+.DS_Store
+.downloads/
+.build/
+third_party/ndk/
+third_party/openssl/
+third_party/libplist/
+*.apk
+*.idsig
+signing.jks
+traces/
+__pycache__/
