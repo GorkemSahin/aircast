@@ -64,7 +64,7 @@ final class SoftVideo extends Pictures {
             e.setDataSource(source);
             MediaFormat f = null;
             for (int i = 0; i < e.getTrackCount() && f == null; i++)
-                if (MediaFormat.MIMETYPE_VIDEO_HEVC.equals(e.getTrackFormat(i).getString(MediaFormat.KEY_MIME))) { f = e.getTrackFormat(i); e.selectTrack(i); }
+                if (MediaFormat.MIMETYPE_VIDEO_HEVC.equals(plain(e.getTrackFormat(i)).getString(MediaFormat.KEY_MIME))) { f = plain(e.getTrackFormat(i)); e.selectTrack(i); }
             if (f == null) throw new IllegalStateException("no HEVC");
             long shift = Math.round(edits.skip(f.containsKey("track-id") ? f.getInteger("track-id") : 0) * 1e6);
             ByteBuffer csd = f.getByteBuffer("csd-0");

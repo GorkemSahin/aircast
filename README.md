@@ -7,10 +7,10 @@ It shows the screen of an iPhone or a Mac on your TV, with sound, at up to 1080p
 It also plays videos you send with the **AirPlay button**, for example from Photos.
 You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 
-- **Works with what the iPhone already has.** Open Screen Mirroring, or tap the AirPlay button of a video, and choose AirCast.
+- **Works with what the iPhone already has.** Open Screen Mirroring, or tap the AirPlay button of a video, and choose your TV.
 - **Smooth.** Each frame stays on the TV as long as it did on the phone, so 60 fps video plays without repeating judder.
 - **Sound in sync.** Sound is timed to the picture, and lost Wi-Fi packets are skipped quickly.
-- **Light.** The TV's video chip does the decoding (MediaCodec). Only upright HDR videos are decoded by the processor, because the chip cannot turn them.
+- **Light.** The TV's video chip does the decoding (MediaCodec). Only on Android 9 are upright HDR videos decoded by the processor, because the chip cannot turn them there.
 - **Stays at home.** AirCast has no account and no server. Mirroring stays inside your network. For a video that is in iCloud, the phone gives the TV a link and the TV gets it from Apple. The TV can be seen only while AirCast is open.
 
 ## What works
@@ -20,7 +20,7 @@ You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 | iPhone screen mirroring | Yes, 1080p up to 60 fps, with sound. Tested with iOS 27 |
 | Mac screen mirroring | Yes, 1080p up to 60 fps, with sound. Tested with macOS 27 on an M1 MacBook Air |
 | AirPlay button in Photos on iPhone and Mac | Yes, wide and upright videos, with sound, pause and seeking |
-| Upright HDR (10-bit HEVC) videos | Yes, up to 720p at 30 fps. Larger ones lie on their side |
+| Upright HDR (10-bit HEVC) videos | Yes. On Android 9 up to 720p at 30 fps; larger ones lie on their side |
 | iPad | Not tested |
 | AirPlay button in other apps (YouTube, Safari) | Not tested |
 | Delay when mirroring | About 0.4 to 0.6 seconds. Good for video and photos, too much for games |
@@ -28,7 +28,7 @@ You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 | Netflix, Disney+ and other protected video | No |
 | Mirroring in 4K, HDR or HEVC | No |
 
-It was made for and tested on one TV: a TCL with Android 9 and a Realtek chip. Other Android TV and Google TV devices with Android 9 or later may work but are not tested.
+It was made for a TCL TV with Android 9 and a Realtek chip. It also runs on an XGIMI projector with Android 14 (model WM03H), tested with test videos and a test stream. Other Android TV and Google TV devices with Android 9 or later may work but are not tested.
 
 > **There is no PIN.** While AirCast is open, anyone on your home network can show their screen or a video on the TV. Close it when you are done.
 
@@ -37,14 +37,14 @@ It was made for and tested on one TV: a TCL with Android 9 and a Realtek chip. O
 1. Connect the iPhone and the TV to the same home network.
 2. Open **AirCast** on the TV.
 3. On the iPhone, open **Control Center** and tap **Screen Mirroring** (two rectangles).
-4. Choose **AirCast**.
+4. Choose your TV. It has the name from its own settings, for example "Living Room TV".
 
 To see a video on the whole TV, turn the phone sideways and play it full screen.
 
 ## Mirror your Mac to Android TV
 
 1. Open **AirCast** on the TV.
-2. On the Mac, open **Control Center**, then **Screen Mirroring**, and choose **AirCast**.
+2. On the Mac, open **Control Center**, then **Screen Mirroring**, and choose your TV.
 
 For a Mac there is also [MacCast](https://github.com/GorkemSahin/maccast), which has its own Mac app and a faster mode.
 
@@ -52,7 +52,7 @@ For a Mac there is also [MacCast](https://github.com/GorkemSahin/maccast), which
 
 1. Open **AirCast** on the TV.
 2. Open a video, for example in Photos, and tap or click the **AirPlay** button. On an iPhone it can be in the share menu.
-3. Choose **AirCast**. The TV gets the video itself, so it plays in its own quality.
+3. Choose your TV. It gets the video itself, so it plays in its own quality.
 
 ## Build
 
@@ -105,10 +105,12 @@ These were measured on the TV above. They may help if you write something simila
 - **MediaCodec's `onFrameRendered` can be one refresh late.** On this TV that happens when no new frame follows. It showed 6% wrong frames where `dumpsys SurfaceFlinger --latency` showed 0.2%.
 - **Android's MediaPlayer can be seconds wrong.** With trimmed iPhone videos its clock jumped 2 to 3 seconds ahead at the start, so sound and picture came apart. AirCast has its own player, which reads the trim marks (edit lists) itself.
 - **A receiver must say it is a TV.** Without `at=1` in its Bonjour record, an AirPlay 2 receiver with an unknown model name is taken for a loudspeaker.
+- **Android 14 can refuse the name.** Its service discovery wants a name that no other service of the device has, even of another kind, and the TV remote service already has the device's name. No error reaches the app. AirCast adds a space at the end that is not seen.
+- **Some devices call an iPhone's HDR video Dolby Vision and have no decoder for it.** It is HEVC with extra notes. AirCast plays it as HEVC.
 
 ## Questions
 
-**Does it work on Fire TV, Xiaomi, Sony, Philips or a projector?** It may, if the device has Android 9 or later. It is not tested there.
+**Does it work on Fire TV, Xiaomi, Sony, Philips or another projector?** It may, if the device has Android 9 or later. It is not tested there.
 
 **The iPhone does not see the TV.** Check that AirCast is open on the TV and that both are on the same network. Guest networks often keep devices apart.
 
@@ -134,7 +136,7 @@ It says what the phone sent, how late it came, and how evenly the TV showed it. 
 
 ## Türkçe
 
-AirCast, iPhone veya Mac ekranını kablosuz olarak Android TV'ye yansıtan ücretsiz ve açık kaynaklı bir AirPlay 2 alıcısıdır. Fotoğraflar'daki bir videoyu AirPlay düğmesiyle de TV'de oynatır. Apple TV gerekmez. TV'de AirCast'i aç, iPhone'da **Denetim Merkezi → Ekran Yansıtma**'ya ya da videonun AirPlay düğmesine dokun ve AirCast'i seç. Ses de TV'den gelir. Netflix gibi korumalı videolar görünmez.
+AirCast, iPhone veya Mac ekranını kablosuz olarak Android TV'ye yansıtan ücretsiz ve açık kaynaklı bir AirPlay 2 alıcısıdır. Fotoğraflar'daki bir videoyu AirPlay düğmesiyle de TV'de oynatır. Apple TV gerekmez. TV'de AirCast'i aç, iPhone'da **Denetim Merkezi → Ekran Yansıtma**'ya ya da videonun AirPlay düğmesine dokun ve TV'ni seç. Ses de TV'den gelir. Netflix gibi korumalı videolar görünmez.
 
 ## License and thanks
 

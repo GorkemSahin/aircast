@@ -4,6 +4,7 @@ import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaPlayer;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -45,12 +46,14 @@ final class UrlPlayer implements Ap2Server.Player {
         set("loading");
         source = CachedSource.open(url, dir);
         Picture pic = source == null ? new Picture() : look(source);
-        // This TV gives 10-bit pictures only to its own video layer, and that layer cannot turn them. So the processor
+        // Newer devices turn pictures in their video layer. The TV with Android 9 does not.
+        boolean turns = Build.VERSION.SDK_INT >= 29;
+        // It gives 10-bit pictures only to its own video layer, and that layer cannot turn them. So the processor
         // decodes them, up to the size it can manage. Larger ones are shown
         // lying on their side: better than no picture.
-        boolean turned10 = pic.turn != 0 && pic.deep, own = turned10 && pic.hevc && pic.duration > 0 && pic.pixels <= SoftVideo.MOST_PIXELS, asStored = turned10 && !own;
+        boolean turned10 = pic.turn != 0 && pic.deep && !turns, own = turned10 && pic.hevc && pic.duration > 0 && pic.pixels <= SoftVideo.MOST_PIXELS, asStored = turned10 && !own;
         Log.i("AirCast", "turn " + pic.turn + (pic.deep ? ", 10 bits" : "") + (own ? ", decoded by the processor" : asStored ? ", cannot be turned here" : ""));
-        Surface s = pic.turn == 0 || turned10 ? screen.surface() : screen.turning();
+        Surface s = pic.turn == 0 || turned10 || turns ? screen.surface() : screen.turning();
         boolean swap = asStored && pic.turn % 180 != 0;
         if (s == null) { l.failed(-1); return; }
         // MediaPlayer's clock jumps 2 to 3 seconds ahead at every start of some videos, and it plays sound and picture of a
@@ -64,7 +67,7 @@ final class UrlPlayer implements Ap2Server.Player {
             show(pic.w, pic.h, pic.turn % 180 != 0 && !asStored);
             if (own) screen.quiet();   // the processor needs some seconds first
             soft = new SoftPlayer(h, screen.display(), (clock, begin) -> own ? new SoftVideo(from, edits, s, pic.turn, start, clock, begin)
-                    : new HardVideo(from, edits, s, !asStored, pic.turn != 0 && !asStored, start, clock, begin, () -> h.post(() -> {
+                    : new HardVideo(from, edits, s, !asStored, pic.turn != 0 && !asStored && !turns, start, clock, begin, () -> h.post(() -> {
                         if (source != from || soft == null) return;   // another video by now
                         soft.release();
                         soft = null;
@@ -138,6 +141,9 @@ final class UrlPlayer implements Ap2Server.Player {
                 }
                 if (f.containsKey(MediaFormat.KEY_DURATION)) r.duration = Math.max(r.duration, f.getLong(MediaFormat.KEY_DURATION) / 1e6);
                 if (!type.startsWith("video/") || r.w > 0) continue;
+                boolean dolby = type.equals("video/dolby-vision");   // always 10 bits
+                f = Pictures.plain(f);
+                type = f.getString(MediaFormat.KEY_MIME);
                 int profile = number(f, MediaFormat.KEY_PROFILE), transfer = number(f, MediaFormat.KEY_COLOR_TRANSFER);
                 r.track = number(f, "track-id");
                 r.turn = number(f, MediaFormat.KEY_ROTATION);
@@ -146,7 +152,7 @@ final class UrlPlayer implements Ap2Server.Player {
                 r.hevc = type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC);
                 int rate = number(f, MediaFormat.KEY_FRAME_RATE);
                 r.pixels = (long) r.w * r.h * (rate > 0 ? rate : 60);
-                r.deep = type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC) && profile > CodecProfileLevel.HEVCProfileMain && profile != CodecProfileLevel.HEVCProfileMainStill
+                r.deep = dolby || type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC) && profile > CodecProfileLevel.HEVCProfileMain && profile != CodecProfileLevel.HEVCProfileMainStill
                         || transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084;
                 Log.i("AirCast", "video track " + type + "  " + r.w + "x" + r.h + " at " + rate + ", profile " + profile + " transfer " + transfer);
             }

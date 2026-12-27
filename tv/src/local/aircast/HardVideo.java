@@ -51,7 +51,7 @@ final class HardVideo extends Pictures {
             e.setDataSource(source);
             MediaFormat f = null;
             for (int i = 0; i < e.getTrackCount() && f == null; i++)
-                if (e.getTrackFormat(i).getString(MediaFormat.KEY_MIME).startsWith("video/")) { f = e.getTrackFormat(i); e.selectTrack(i); }
+                if (e.getTrackFormat(i).getString(MediaFormat.KEY_MIME).startsWith("video/")) { f = plain(e.getTrackFormat(i)); e.selectTrack(i); }
             if (f == null) throw new IllegalStateException("no picture");
             long shift = Math.round(edits.skip(f.containsKey("track-id") ? f.getInteger("track-id") : 0) * 1e6);
             if (!turn) f.setInteger(MediaFormat.KEY_ROTATION, 0);
@@ -63,6 +63,7 @@ final class HardVideo extends Pictures {
             int have = 0;
             long from = 0;
             double zero = 0;   // System.nanoTime() in seconds when the video was at 0; kept still, so that pictures come evenly
+            long came = 0;   // when the decoder gave the last picture
             boolean fed = false, end = false, told = true, fresh = false, idle;
             while (true) {
                 synchronized (this) {
@@ -71,6 +72,7 @@ final class HardVideo extends Pictures {
                         have = wanted;
                         from = (long) (target * 1e6);
                         fed = end = told = false;
+                        came = 0;
                         fresh = have > 1;   // after a jump at once; at the start the picture waits for the sound
                         queue.clear();
                         c.flush();
@@ -90,11 +92,13 @@ final class HardVideo extends Pictures {
                 int out = end || queue.size() >= AHEAD ? -1 : c.dequeueOutputBuffer(info, 0);
                 if (out >= 0) {
                     idle = false;
+                    came = System.nanoTime();
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) end = true;
                     if (info.size == 0 || info.presentationTimeUs < from - 10_000) c.releaseOutputBuffer(out, false);
                     else queue.add(new long[] {out, info.presentationTimeUs});
                 }
-                if (!told && (end || queue.size() >= AHEAD)) { told = true; ready.run(); }
+                // some decoders have so few buffers that they never get that far ahead
+                if (!told && (end || queue.size() >= AHEAD || came != 0 && System.nanoTime() - came > 200_000_000)) { told = true; ready.run(); }
                 double wait = .005;
                 if (!queue.isEmpty()) {
                     double sys = System.nanoTime() / 1e9, exact = sys - clock.now(), pts = queue.peek()[1] / 1e6;

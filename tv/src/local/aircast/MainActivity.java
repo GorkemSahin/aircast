@@ -43,7 +43,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private WifiManager.WifiLock wifi;
     private final Object lock = new Object();
     private boolean surfaceReady;
-    private static final String NAME = "AirCast";
     private Ap2Server ap2;
     private Receiver receiver;
     private Replay replay;
@@ -84,7 +83,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         label = text(24, 0xF2FFFFFF, (int) (22 * dp));
         box.addView(label);
         TextView name = text(16, 0x99FFFFFF, (int) (10 * dp));
-        name.setText(NAME);
+        name.setText("AirCast");
         box.addView(name);
         idle = box;
         root.addView(idle, new FrameLayout.LayoutParams(-1, -1));
@@ -133,7 +132,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void playing(int w, int h) { MainActivity.this.playing(w, h); }
             public void idle() { if (mirrors) { mirrors = false; MainActivity.this.idle(); } }
             public void problem(String text) { MainActivity.this.problem(text); }
-        }, (NsdManager) getSystemService(NSD_SERVICE), NAME + " Mirror", a, new File(getFilesDir(), "airplay.pem"), trace, false);
+        }, (NsdManager) getSystemService(NSD_SERVICE), deviceName(), a, new File(getFilesDir(), "airplay.pem"), trace, false);
         receiver.open();
         if (ap2 != null) ap2.mirrors = receiver.ap2;
     }
@@ -155,11 +154,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NsdManager nsd = (NsdManager) getSystemService(NSD_SERVICE);
         try {
             player = new UrlPlayer(this, getCacheDir());
-            ap2 = new Ap2Server(NAME, address(), seed(), videos(player), FairPlay::answer, s -> {
+            String name = deviceName();
+            ap2 = new Ap2Server(name, address(), seed(), videos(player), FairPlay::answer, s -> {
                 for (int i = 0; i < s.length(); i += 3500) Log.i("AirPlay2", s.substring(i, Math.min(s.length(), i + 3500)));
             });
             NsdServiceInfo i = new NsdServiceInfo();
-            i.setServiceName(NAME);
+            // Android 14 refuses a name that any other service of this device has, even of another kind, and says so
+            // only in its log. The remote control service has the device's name. A space at the end, which is not seen, helps.
+            i.setServiceName(Build.VERSION.SDK_INT >= 34 ? name + "\u00a0" : name);
             i.setServiceType("_airplay._tcp");
             i.setPort(ap2.port());
             for (Map.Entry<String, String> e : ap2.txt().entrySet()) i.setAttribute(e.getKey(), e.getValue());
@@ -290,8 +292,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (wifi.isHeld()) wifi.release();
             pulse.run(false);
             turned.setVisibility(View.GONE);
-            label.setText(Locale.getDefault().getLanguage().equals("tr") ? "Ekran Yansıtma'dan ya da bir videonun AirPlay düğmesinden AirCast'yi seç."
-                    : "Choose AirCast in Screen Mirroring, or with the AirPlay button of a video.");
+            label.setText(Locale.getDefault().getLanguage().equals("tr") ? "Ekran Yansıtma'dan ya da bir videonun AirPlay düğmesinden “" + deviceName() + "” seçeneğini seç."
+                    : "Choose “" + deviceName() + "” in Screen Mirroring, or with the AirPlay button of a video.");
             idle.setVisibility(View.VISIBLE);
         });
     }

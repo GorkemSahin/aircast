@@ -1,5 +1,8 @@
 package local.aircast;
 
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+
 /** The picture of a video, shown by the clock of a SoftPlayer. */
 abstract class Pictures {
     interface Clock { /** Seconds in the video. */ double now(); }
@@ -23,5 +26,13 @@ abstract class Pictures {
         lastShown = shown;
         lastPts = pts;
         return (long) ((shown - p / 2) * 1e9);   // the TV takes the first refresh after the given time
+    }
+
+    /** Some devices call an iPhone's HDR video Dolby Vision, and then have no decoder for it. It is HEVC with extra notes, and plays as that. */
+    static MediaFormat plain(MediaFormat f) {
+        if (!"video/dolby-vision".equals(f.getString(MediaFormat.KEY_MIME))) return f;
+        f.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC);
+        f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10);
+        return f;
     }
 }
