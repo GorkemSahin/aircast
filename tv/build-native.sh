@@ -25,5 +25,10 @@ for ABI in "$@"; do
   "$TC/$T-clang++" -shared -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -o "$B/lib/$ABI/libaircast.so" "$O"/*.o \
     "$B/libplist/src/.libs/libplist-2.0.a" "$B/openssl/libcrypto.a" -llog -lm
   "$TC/llvm-strip" "$B/lib/$ABI/libaircast.so"
-  ls -l "$B/lib/$ABI/libaircast.so"
+  # its own library, so that FFmpeg (LGPL) stays apart and can be replaced
+  FF=$ROOT/third_party/ffmpeg
+  "$TC/$T-clang" -shared -O3 -Wall -Wextra -fPIC -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-Bsymbolic -isystem "$FF" -isystem "$B/ffmpeg" \
+    -o "$B/lib/$ABI/libsoftvideo.so" native/soft/softvideo_jni.c "$B/ffmpeg/libavcodec/libavcodec.a" "$B/ffmpeg/libavutil/libavutil.a" -landroid -lEGL -lGLESv2 -llog -lm
+  "$TC/llvm-strip" "$B/lib/$ABI/libsoftvideo.so"
+  ls -l "$B/lib/$ABI/"*.so
 done

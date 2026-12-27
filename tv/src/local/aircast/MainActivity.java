@@ -3,8 +3,10 @@ package local.aircast;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
 import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,7 +17,9 @@ import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -25,19 +29,28 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Locale;
+import java.util.Map;
 
 /** Visible to phones only while this screen is open. Nothing runs in the background. */
-public final class MainActivity extends Activity implements SurfaceHolder.Callback, Receiver.Screen {
+public final class MainActivity extends Activity implements SurfaceHolder.Callback, UrlPlayer.Screen {
     private FrameLayout root;
     private SurfaceView view;
+    private TextureView turned;
+    private Surface turnedSurface;
     private TextView label;
     private View idle;
     private Pulse pulse;
     private WifiManager.WifiLock wifi;
     private final Object lock = new Object();
     private boolean surfaceReady;
+    private static final String NAME = "AirCast";
+    private Ap2Server ap2;
     private Receiver receiver;
     private Replay replay;
+    /** The screen belongs to a mirroring session now, not to a video. */
+    private volatile boolean mirrors;
+    private UrlPlayer player;
+    private NsdManager.RegistrationListener announced;
     /** The TV's screensaver hides this screen, and with it the TV from phones. Hold it off for a while. */
     private static final long WAIT_MS = 30 * 60_000;
     private final Runnable letSleep = () -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -49,6 +62,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         view = new SurfaceView(this);
         view.getHolder().addCallback(this);
         root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        turned = new TextureView(this);
+        turned.setVisibility(View.GONE);
+        turned.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            public void onSurfaceTextureAvailable(SurfaceTexture t, int w, int h) { synchronized (lock) { turnedSurface = new Surface(t); lock.notifyAll(); } }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) { }
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture t) { synchronized (lock) { turnedSurface = null; } return true; }
+            public void onSurfaceTextureUpdated(SurfaceTexture t) { }
+        });
+        root.addView(turned, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         pulse = new Pulse(this);
         root.addView(pulse, new FrameLayout.LayoutParams(2, 2, Gravity.BOTTOM | Gravity.END));
         float dp = getResources().getDisplayMetrics().density;
@@ -62,7 +84,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         label = text(24, 0xF2FFFFFF, (int) (22 * dp));
         box.addView(label);
         TextView name = text(16, 0x99FFFFFF, (int) (10 * dp));
-        name.setText(deviceName());
+        name.setText(NAME);
         box.addView(name);
         idle = box;
         root.addView(idle, new FrameLayout.LayoutParams(-1, -1));
@@ -91,15 +113,86 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             Trace.on = new Trace(new File(getExternalFilesDir(null), "trace-" + System.currentTimeMillis() / 1000 + ".csv"));
         } catch (Exception e) { Log.w("AirCast", "no trace", e); }
         idle();
-        receiver = new Receiver(this, (NsdManager) getSystemService(NSD_SERVICE), deviceName(), address(), new File(getFilesDir(), "airplay.pem"), trace);
+        openAp2();
+        openMirror(trace);
+        String file = getIntent().getStringExtra("replay");   // tools/replay.sh
+        if (file == null) return;
+        getIntent().removeExtra("replay");
+        Receiver.rawHeader = getIntent().getBooleanExtra("raw", false);
+        replay = new Replay(receiver, file);
+        root.postDelayed(replay::start, getIntent().getIntExtra("wait", 0) * 1000L);
+    }
+
+    /** Mirroring comes in through the AirPlay 2 server; the receiver shows it. */
+    private void openMirror(boolean trace) {
+        UrlPlayer videos = player;
+        byte[] a = address();
+        a[5] ^= 1;
+        receiver = new Receiver(new Receiver.Screen() {
+            public Surface surface() { mirrors = true; if (videos != null) videos.free(); return MainActivity.this.surface(); }
+            public void playing(int w, int h) { MainActivity.this.playing(w, h); }
+            public void idle() { if (mirrors) { mirrors = false; MainActivity.this.idle(); } }
+            public void problem(String text) { MainActivity.this.problem(text); }
+        }, (NsdManager) getSystemService(NSD_SERVICE), NAME + " Mirror", a, new File(getFilesDir(), "airplay.pem"), trace, false);
         receiver.open();
-        String file = getIntent().getStringExtra("replay");
-        if (file != null) {
-            getIntent().removeExtra("replay");
-            Receiver.rawHeader = getIntent().getBooleanExtra("raw", false);
-            replay = new Replay(receiver, file);
-            replay.start();
+        if (ap2 != null) ap2.mirrors = receiver.ap2;
+    }
+
+    /** Videos come from here. The last one to start gets the screen. */
+    private Ap2Server.Player videos(UrlPlayer p) {
+        return new Ap2Server.Player() {
+            public void load(String uuid, String url, double start, Ap2Server.Listener l) { Receiver r = receiver; if (r != null) r.free(); p.load(uuid, url, start, l); }
+            public void rate(double r) { p.rate(r); }
+            public void seek(double s) { p.seek(s); }
+            public double position() { return p.position(); }
+            public double duration() { return p.duration(); }
+            public String state() { return p.state(); }
+            public void stop() { p.stop(); }
+        };
+    }
+
+    private void openAp2() {
+        NsdManager nsd = (NsdManager) getSystemService(NSD_SERVICE);
+        try {
+            player = new UrlPlayer(this, getCacheDir());
+            ap2 = new Ap2Server(NAME, address(), seed(), videos(player), FairPlay::answer, s -> {
+                for (int i = 0; i < s.length(); i += 3500) Log.i("AirPlay2", s.substring(i, Math.min(s.length(), i + 3500)));
+            });
+            NsdServiceInfo i = new NsdServiceInfo();
+            i.setServiceName(NAME);
+            i.setServiceType("_airplay._tcp");
+            i.setPort(ap2.port());
+            for (Map.Entry<String, String> e : ap2.txt().entrySet()) i.setAttribute(e.getKey(), e.getValue());
+            announced = new NsdManager.RegistrationListener() {
+                public void onRegistrationFailed(NsdServiceInfo x, int e) { Log.w("AirPlay2", "announce failed " + e); }
+                public void onUnregistrationFailed(NsdServiceInfo x, int e) { }
+                public void onServiceRegistered(NsdServiceInfo x) { Log.i("AirPlay2", "announced " + x.getServiceName() + " on " + ap2.port()); }
+                public void onServiceUnregistered(NsdServiceInfo x) { }
+            };
+            nsd.registerService(i, NsdManager.PROTOCOL_DNS_SD, announced);
+        } catch (Exception e) {
+            Log.e("AirPlay2", "could not start", e);
+            problem("AirCast could not start");
         }
+    }
+
+    private void closeAp2() {
+        if (announced != null) try { ((NsdManager) getSystemService(NSD_SERVICE)).unregisterService(announced); } catch (IllegalArgumentException ignored) { }
+        announced = null;
+        Ap2Server a = ap2;
+        if (a != null) new Thread(a::close).start();   // closing a connection is network work
+        ap2 = null;
+        if (player != null) player.close();
+        player = null;
+    }
+
+    private byte[] seed() {
+        SharedPreferences p = getPreferences(MODE_PRIVATE);
+        String s = p.getString("seed", null);
+        if (s != null) return Base64.decode(s, Base64.DEFAULT);
+        byte[] a = Hap.random(32);
+        p.edit().putString("seed", Base64.encodeToString(a, Base64.NO_WRAP)).apply();
+        return a;
     }
 
     @Override protected void onStop() {
@@ -108,6 +201,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (replay != null) replay.end();
         replay = null;
         receiver.close();
+        receiver = null;
+        mirrors = false;
+        closeAp2();
         if (Trace.on != null) Trace.on.flush();
     }
 
@@ -134,9 +230,32 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public Surface surface() {
+        runOnUiThread(() -> turned.setVisibility(View.GONE));
         synchronized (lock) {
             try { for (int i = 0; i < 30 && !surfaceReady; i++) lock.wait(100); } catch (InterruptedException ignored) { }
-            return surfaceReady ? view.getHolder().getSurface() : null;
+            if (!surfaceReady) return null;
+            Surface s = view.getHolder().getSurface();
+            SoftVideo.wipe(s);   // or the end of the video before would show first
+            return s;
+        }
+    }
+
+    /** A new surface for each video, or the last picture of the one before would show until the first new one. */
+    @Override public Surface turning() {
+        synchronized (lock) {
+            turnedSurface = null;
+            if (surfaceReady) SoftVideo.wipe(view.getHolder().getSurface());   // it can be seen through the new one until that has a picture
+        }
+        runOnUiThread(() -> {
+            ViewGroup parent = (ViewGroup) turned.getParent();
+            int at = parent.indexOfChild(turned);
+            parent.removeViewAt(at);
+            turned.setVisibility(View.VISIBLE);
+            parent.addView(turned, at);
+        });
+        synchronized (lock) {
+            try { for (int i = 0; i < 30 && turnedSurface == null; i++) lock.wait(100); } catch (InterruptedException ignored) { }
+            return turnedSurface;
         }
     }
 
@@ -147,20 +266,32 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             wifi.acquire();
             pulse.run(true);
             float k = Math.min(root.getWidth() / (float) w, root.getHeight() / (float) h);
-            view.setLayoutParams(new FrameLayout.LayoutParams(Math.round(w * k), Math.round(h * k), Gravity.CENTER));
+            for (View v : new View[] {view, turned}) v.setLayoutParams(new FrameLayout.LayoutParams(Math.round(w * k), Math.round(h * k), Gravity.CENTER));
             idle.setVisibility(View.GONE);
         });
     }
 
+    @Override public void quiet() {
+        runOnUiThread(() -> {
+            pulse.run(false);
+            label.setText(Locale.getDefault().getLanguage().equals("tr") ? "Video hazırlanıyor" : "Getting the video ready");
+            idle.setVisibility(View.VISIBLE);
+        });
+    }
+    @Override public android.view.Display display() { return getWindowManager().getDefaultDisplay(); }
+    @Override public void reveal() { runOnUiThread(() -> idle.setVisibility(View.GONE)); }
+
     @Override public void idle() {
+        if (mirrors) return;   // a video ended behind it
         runOnUiThread(() -> {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             root.removeCallbacks(letSleep);
             root.postDelayed(letSleep, Trace.on != null ? 12 * WAIT_MS : WAIT_MS);   // measuring needs a person, who may come late
             if (wifi.isHeld()) wifi.release();
             pulse.run(false);
-            label.setText(Locale.getDefault().getLanguage().equals("tr") ? "Hazır. iPhone'unda Ekran Yansıtma'yı aç ve bu TV'yi seç."
-                    : "Ready. Open Screen Mirroring on your iPhone and choose this TV.");
+            turned.setVisibility(View.GONE);
+            label.setText(Locale.getDefault().getLanguage().equals("tr") ? "Ekran Yansıtma'dan ya da bir videonun AirPlay düğmesinden AirCast'yi seç."
+                    : "Choose AirCast in Screen Mirroring, or with the AirPlay button of a video.");
             idle.setVisibility(View.VISIBLE);
         });
     }

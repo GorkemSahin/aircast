@@ -11,6 +11,8 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** The AirPlay server. The protocol is UxPlay's (native/), playback is done here. The on... methods are called from native threads. */
 final class Receiver {
@@ -30,6 +32,8 @@ final class Receiver {
     private final byte[] name, hw;
     private final File key;
     private final boolean debug;
+    /** Also announce the older kind of mirroring under this name. AirPlay 2 has its own way in: see ap2. */
+    private final boolean older;
     /** One for the whole app. The native side holds one server, so an old one must be gone before a new one starts. */
     private static final HandlerThread THREAD = new HandlerThread("server");
     private final Handler server;
@@ -53,13 +57,14 @@ final class Receiver {
     private native int start(byte[] name, byte[] hw, String keyFile, int w, int h, int fps, boolean debug);
     private native void stop();
 
-    Receiver(Screen screen, NsdManager nsd, String name, byte[] hw, File key, boolean debug) {
+    Receiver(Screen screen, NsdManager nsd, String name, byte[] hw, File key, boolean debug, boolean older) {
         this.screen = screen;
         this.nsd = nsd;
         this.name = name.getBytes(StandardCharsets.UTF_8);
         this.hw = hw;
         this.key = key;
         this.debug = debug;
+        this.older = older;
         server = new Handler(THREAD.getLooper());
     }
 
@@ -68,9 +73,9 @@ final class Receiver {
     private void restart() { server.post(() -> { if (started) { end(); begin(); } }); }
 
     private void begin() {
-        int port = start(name, hw, key.getPath(), 1920, 1080, 60, debug);
-        Log.i("AirCast", "listening on " + port);
         started = true;
+        int port = older ? start(name, hw, key.getPath(), 1920, 1080, 60, debug) : 1;
+        if (older) Log.i("AirCast", "listening on " + port);
         if (port <= 0) screen.problem("AirCast could not start (" + port + ")");
         server.postDelayed(this::watch, 5000);
     }
@@ -79,9 +84,19 @@ final class Receiver {
         server.removeCallbacksAndMessages(null);
         if (!started) return;
         started = false;
+        Runnable r = hangUp;
+        hangUp = null;
+        if (r != null) r.run();
         for (NsdManager.RegistrationListener l : announced) try { nsd.unregisterService(l); } catch (IllegalArgumentException ignored) { }
         announced.clear();
-        stop();
+        if (older) stop();
+    }
+
+    /** Ends mirroring if there is any, and returns when the surface is free. */
+    void free() {
+        if (!mirroring) return;
+        CountDownLatch done = new CountDownLatch(1);
+        if (server.post(() -> { if (started) { end(); begin(); } done.countDown(); })) try { done.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
     }
 
     /** The phone reports every two seconds. If it went away without a word, start again, or the TV would stay on the last picture. */
@@ -117,6 +132,19 @@ final class Receiver {
     private void onClient(String model) { Log.i("AirCast", "connected: " + model); }
     void onAlive() { lastAlive = System.currentTimeMillis(); }
     private void onLost() { restart(); }
+
+    /** Ends an AirPlay 2 session that mirrors; null if there is none. The older kind is ended by stop(). */
+    private volatile Runnable hangUp;
+
+    /** Mirroring that came over AirPlay 2. */
+    final Ap2Mirror.Sink ap2 = new Ap2Mirror.Sink() {
+        public void mirror(boolean on, Runnable hangUp) { Receiver.this.hangUp = hangUp; onMirror(on); }
+        public void size(int sw, int sh, int w, int h) { onSize(sw, sh, w, h); }
+        public void video(byte[] b, long at, long arrived) { onVideo(b, at, arrived, false); }
+        public void audio(byte[] b, long at, long arrived, int kind) { onAudio(b, at, arrived, kind); }
+        public void alive() { onAlive(); }
+        public void volume(float db) { onVolume(db); }
+    };
 
     void onMirror(boolean on) {
         Log.i("AirCast", "mirroring " + on);
