@@ -46,14 +46,14 @@ final class UrlPlayer implements Ap2Server.Player {
         set("loading");
         source = CachedSource.open(url, dir);
         Picture pic = source == null ? new Picture() : look(source);
-        // Newer devices turn pictures in their video layer. The TV with Android 9 does not.
-        boolean turns = Build.VERSION.SDK_INT >= 29;
-        // It gives 10-bit pictures only to its own video layer, and that layer cannot turn them. So the processor
-        // decodes them, up to the size it can manage. Larger ones are shown
-        // lying on their side: better than no picture.
-        boolean turned10 = pic.turn != 0 && pic.deep && !turns, own = turned10 && pic.hevc && pic.duration > 0 && pic.pixels <= SoftVideo.MOST_PIXELS, asStored = turned10 && !own;
+        // The video layer does not turn pictures. Some take the wish without an error and show them lying and squeezed,
+        // and a screenshot does not show that. So the graphics chip turns them. It cannot be given
+        // 10-bit pictures by every decoder: the processor decodes those, up to the size it can manage. Larger ones are
+        // shown lying on their side on Android 9: better than no picture.
+        boolean turned10 = pic.turn != 0 && pic.deep, own = turned10 && pic.hevc && pic.duration > 0 && pic.pixels <= SoftVideo.MOST_PIXELS;
+        boolean asStored = turned10 && !own && Build.VERSION.SDK_INT < 29;
         Log.i("AirCast", "turn " + pic.turn + (pic.deep ? ", 10 bits" : "") + (own ? ", decoded by the processor" : asStored ? ", cannot be turned here" : ""));
-        Surface s = pic.turn == 0 || turned10 || turns ? screen.surface() : screen.turning();
+        Surface s = pic.turn == 0 || own || asStored ? screen.surface() : screen.turning();
         boolean swap = asStored && pic.turn % 180 != 0;
         if (s == null) { l.failed(-1); return; }
         // MediaPlayer's clock jumps 2 to 3 seconds ahead at every start of some videos, and it plays sound and picture of a
@@ -67,7 +67,7 @@ final class UrlPlayer implements Ap2Server.Player {
             show(pic.w, pic.h, pic.turn % 180 != 0 && !asStored);
             if (own) screen.quiet();   // the processor needs some seconds first
             soft = new SoftPlayer(h, screen.display(), (clock, begin) -> own ? new SoftVideo(from, edits, s, pic.turn, start, clock, begin)
-                    : new HardVideo(from, edits, s, !asStored, pic.turn != 0 && !asStored && !turns, start, clock, begin, () -> h.post(() -> {
+                    : new HardVideo(from, edits, s, !asStored, pic.turn != 0 && !asStored, start, clock, begin, () -> h.post(() -> {
                         if (source != from || soft == null) return;   // another video by now
                         soft.release();
                         soft = null;

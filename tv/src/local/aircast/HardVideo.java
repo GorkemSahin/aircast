@@ -27,6 +27,7 @@ final class HardVideo extends Pictures {
     private int wanted = 1;      // counts the seeks asked for
     private boolean stopped;
     private int drawn, dropped;
+    private boolean told;        // that the first pictures are here
 
     /** late: the surface shows a picture as soon as it gets it, and does not look at its time. turn: as the file says. */
     HardVideo(MediaDataSource source, Edits edits, Surface surface, boolean turn, boolean late, double start, Clock clock, Runnable ready, Runnable failed) {
@@ -44,6 +45,17 @@ final class HardVideo extends Pictures {
 
     private void run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+        boolean broken = play();
+        for (int i = 0; i < 2 && broken && !told && drawn == 0; i++) {   // some decoders fail now and then, and work the next time
+            synchronized (this) { if (stopped) return; }
+            Log.i("AirCast", "hard video: once more");
+            broken = play();
+        }
+        if (broken) failed.run();   // after the surface is free
+    }
+
+    /** False if it was stopped, true if it broke. */
+    private boolean play() {
         MediaExtractor e = new MediaExtractor();
         MediaCodec c = null;
         boolean broken = false;
@@ -64,10 +76,11 @@ final class HardVideo extends Pictures {
             long from = 0;
             double zero = 0;   // System.nanoTime() in seconds when the video was at 0; kept still, so that pictures come evenly
             long came = 0;   // when the decoder gave the last picture
-            boolean fed = false, end = false, told = true, fresh = false, idle;
+            int given = 0, got = 0;   // pictures to and from the decoder
+            boolean fed = false, end = false, fresh = false, idle;
             while (true) {
                 synchronized (this) {
-                    if (stopped) return;
+                    if (stopped) return false;
                     if (have != wanted) {
                         have = wanted;
                         from = (long) (target * 1e6);
@@ -86,6 +99,7 @@ final class HardVideo extends Pictures {
                     ByteBuffer b = c.getInputBuffer(in);
                     int n = e.readSampleData(b, 0);
                     fed = n < 0;
+                    if (!fed) given++;
                     c.queueInputBuffer(in, 0, Math.max(0, n), fed ? 0 : e.getSampleTime() - shift, fed ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
                     e.advance();
                 }
@@ -93,10 +107,13 @@ final class HardVideo extends Pictures {
                 if (out >= 0) {
                     idle = false;
                     came = System.nanoTime();
+                    if (info.size > 0) got++;
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) end = true;
                     if (info.size == 0 || info.presentationTimeUs < from - 10_000) c.releaseOutputBuffer(out, false);
                     else queue.add(new long[] {out, info.presentationTimeUs});
                 }
+                // it can also break without an error, and then takes everything and gives nothing
+                if (got == 0 && (end || given > 90)) throw new IllegalStateException("no picture from " + given);
                 // some decoders have so few buffers that they never get that far ahead
                 if (!told && (end || queue.size() >= AHEAD || came != 0 && System.nanoTime() - came > 200_000_000)) { told = true; ready.run(); }
                 double wait = .005;
@@ -126,6 +143,6 @@ final class HardVideo extends Pictures {
             if (c != null) try { c.release(); } catch (RuntimeException ignored) { }
             e.release();
         }
-        if (broken) failed.run();   // after the surface is free
+        return broken;
     }
 }

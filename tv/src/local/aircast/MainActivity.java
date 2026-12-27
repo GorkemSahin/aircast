@@ -43,6 +43,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private WifiManager.WifiLock wifi;
     private final Object lock = new Object();
     private boolean surfaceReady;
+    private int made;   // counts the surfaces of view
     private Ap2Server ap2;
     private Receiver receiver;
     private Replay replay;
@@ -233,21 +234,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public Surface surface() {
         runOnUiThread(() -> turned.setVisibility(View.GONE));
+        return clean();
+    }
+
+    /** The surface of the video layer, without the end of the video before: that would show first. */
+    private Surface clean() {
+        // The display service of an Android 14 projector crashed, and all of Android's screen with it, while it cleared away
+        // the pictures of an earlier video from a layer that was in use again. There every video gets a new layer.
+        boolean renew = Build.VERSION.SDK_INT >= 34;
+        int before;
+        synchronized (lock) { before = made; }
+        if (renew) runOnUiThread(() -> {
+            root.removeView(view);
+            root.addView(view, 0);
+        });
         synchronized (lock) {
-            try { for (int i = 0; i < 30 && !surfaceReady; i++) lock.wait(100); } catch (InterruptedException ignored) { }
+            try { for (int i = 0; i < 30 && !(surfaceReady && (!renew || made > before)); i++) lock.wait(100); } catch (InterruptedException ignored) { }
             if (!surfaceReady) return null;
             Surface s = view.getHolder().getSurface();
-            SoftVideo.wipe(s);   // or the end of the video before would show first
+            if (!renew) SoftVideo.wipe(s);
             return s;
         }
     }
 
     /** A new surface for each video, or the last picture of the one before would show until the first new one. */
     @Override public Surface turning() {
-        synchronized (lock) {
-            turnedSurface = null;
-            if (surfaceReady) SoftVideo.wipe(view.getHolder().getSurface());   // it can be seen through the new one until that has a picture
-        }
+        synchronized (lock) { turnedSurface = null; }
+        clean();   // it can be seen through the new one until that has a picture
         runOnUiThread(() -> {
             ViewGroup parent = (ViewGroup) turned.getParent();
             int at = parent.indexOfChild(turned);
@@ -300,7 +313,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void problem(String text) { runOnUiThread(() -> { label.setText(text); idle.setVisibility(View.VISIBLE); }); }
 
-    @Override public void surfaceCreated(SurfaceHolder h) { synchronized (lock) { surfaceReady = true; lock.notifyAll(); } }
+    @Override public void surfaceCreated(SurfaceHolder h) { synchronized (lock) { surfaceReady = true; made++; lock.notifyAll(); } }
     @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
     @Override public void surfaceDestroyed(SurfaceHolder h) { synchronized (lock) { surfaceReady = false; } }
 }

@@ -10,7 +10,7 @@ You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 - **Works with what the iPhone already has.** Open Screen Mirroring, or tap the AirPlay button of a video, and choose your TV.
 - **Smooth.** Each frame stays on the TV as long as it did on the phone, so 60 fps video plays without repeating judder.
 - **Sound in sync.** Sound is timed to the picture, and lost Wi-Fi packets are skipped quickly.
-- **Light.** The TV's video chip does the decoding (MediaCodec). Only on Android 9 are upright HDR videos decoded by the processor, because the chip cannot turn them there.
+- **Light.** The TV's video chip does the decoding (MediaCodec). Only upright HDR videos up to 720p are decoded by the processor, because the chip cannot turn them.
 - **Stays at home.** AirCast has no account and no server. Mirroring stays inside your network. For a video that is in iCloud, the phone gives the TV a link and the TV gets it from Apple. The TV can be seen only while AirCast is open.
 
 ## What works
@@ -20,7 +20,7 @@ You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 | iPhone screen mirroring | Yes, 1080p up to 60 fps, with sound. Tested with iOS 27 |
 | Mac screen mirroring | Yes, 1080p up to 60 fps, with sound. Tested with macOS 27 on an M1 MacBook Air |
 | AirPlay button in Photos on iPhone and Mac | Yes, wide and upright videos, with sound, pause and seeking |
-| Upright HDR (10-bit HEVC) videos | Yes. On Android 9 up to 720p at 30 fps; larger ones lie on their side |
+| Upright HDR (10-bit HEVC) videos | Yes, up to 720p at 30 fps. Larger ones lie on their side on Android 9, and are turned by the graphics chip on newer versions |
 | iPad | Not tested |
 | AirPlay button in other apps (YouTube, Safari) | Not tested |
 | Delay when mirroring | About 0.4 to 0.6 seconds. Good for video and photos, too much for games |
@@ -106,6 +106,9 @@ These were measured on the TV above. They may help if you write something simila
 - **Android's MediaPlayer can be seconds wrong.** With trimmed iPhone videos its clock jumped 2 to 3 seconds ahead at the start, so sound and picture came apart. AirCast has its own player, which reads the trim marks (edit lists) itself.
 - **A receiver must say it is a TV.** Without `at=1` in its Bonjour record, an AirPlay 2 receiver with an unknown model name is taken for a loudspeaker.
 - **Android 14 can refuse the name.** Its service discovery wants a name that no other service of the device has, even of another kind, and the TV remote service already has the device's name. No error reaches the app. AirCast adds a space at the end that is not seen.
+- **The video layer may not turn a picture, and not say so.** The projector's layer takes `KEY_ROTATION` without an error and shows the picture lying and squeezed. A screenshot looks right, because the graphics chip draws it. Only the log of the display hardware tells. AirCast lets the graphics chip turn the picture.
+- **A decoder can fail now and then.** The projector's decoders sometimes break at the start of a video that plays well the next time. They may give an error, or take every picture and give none back. AirCast tries again, up to two times.
+- **The display service of Android can crash.** On the projector it did so while it cleared away the pictures of an earlier video, and Android's screen started anew. On Android 14 and later AirCast gives every video a new layer, so that old pictures are not in the way. Taking screenshots while a video plays may also set it off there.
 - **Some devices call an iPhone's HDR video Dolby Vision and have no decoder for it.** It is HEVC with extra notes. AirCast plays it as HEVC.
 
 ## Questions
