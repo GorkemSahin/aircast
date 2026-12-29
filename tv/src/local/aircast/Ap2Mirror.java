@@ -61,51 +61,57 @@ final class Ap2Mirror implements Closeable {
         String id = Long.toUnsignedString(((Number) stream.get("streamConnectionID")).longValue());
         ServerSocket s = keep(new ServerSocket(0));
         if (!on) { on = true; sink.mirror(true, hangUp); }
-        start("mirror", () -> { try (Socket c = keep(s.accept())) { log.line("mirror connected"); picture(new DataInputStream(new java.io.BufferedInputStream(c.getInputStream(), 1 << 18)), id); log.line("mirror closed"); } });
+        start("mirror", () -> { try (Socket c = keep(s.accept())) { log.line("mirror connected"); new Picture(id).read(new DataInputStream(new java.io.BufferedInputStream(c.getInputStream(), 1 << 18))); log.line("mirror closed"); } });
         return s.getLocalPort();
     }
 
-    private byte[] key;
-    private boolean headed;   // the header is part of what the seal covers
+    /** One stream of pictures. A phone ends it when an app plays a video, and starts another in the same session: with a new number, so with a new key. */
+    private final class Picture {
+        private final String id;
+        Picture(String id) { this.id = id; }
 
-    private byte[] open(byte[] head, byte[] b, long n, String id) throws GeneralSecurityException {
-        if (key != null) return Hap.chacha(false, key, Hap.nonce(n), headed ? head : null, b, 0, b.length);
-        for (String dir : new String[] {"Output", "Input"}) for (boolean h : new boolean[] {true, false}) try {
-            byte[] k = Hap.derive(secret, "DataStream-Salt" + id, "DataStream-" + dir + "-Encryption-Key"), r = Hap.chacha(false, k, Hap.nonce(n), h ? head : null, b, 0, b.length);
-            key = k;
-            headed = h;
-            log.line("the picture opens with the " + dir + " key" + (h ? ", header covered" : ""));
-            return r;
-        } catch (GeneralSecurityException ignored) { }
-        throw new GeneralSecurityException("no key opens the picture");
-    }
+        private byte[] key;
+        private boolean headed;   // the header is part of what the seal covers
 
-    private void picture(DataInputStream in, String id) throws Exception {
-        byte[] head = new byte[128], config = null;
-        long sealed = 0;
-        int seen = 0;
-        while (true) {
-            in.readFully(head);
-            long at = now();
-            ByteBuffer h = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN);
-            int n = h.getInt(0), kind = head[4] & 0xff;
-            if (n < 0 || n > 16 << 20) throw new IOException("a picture of " + n + " bytes");
-            byte[] b = new byte[n];
-            in.readFully(b);
-            if (seen++ < 6) log.line("mirror: kind " + kind + ", " + n + " bytes, header " + Hap.hex(head, kind == 1 ? 64 : 24) + (kind == 0 ? "" : ", " + Hap.hex(b, 48)));
-            sink.alive();
-            long us = micros(h.getLong(8));
-            if (kind == 1) {
-                sink.size((int) h.getFloat(40), (int) h.getFloat(44), (int) h.getFloat(56), (int) h.getFloat(60));
-                config = config(b);
-            } else if (kind == 0) {
-                byte[] p;
-                try { p = open(head, b, sealed, id); }
-                catch (GeneralSecurityException e) { if (seen < 20) log.line("picture " + sealed + ": " + e); if (key == null && seen > 60) throw e; sealed++; continue; }
-                sealed++;
-                if (!marks(p)) { log.line("not H.264: " + Hap.hex(p, 24)); continue; }
-                if (config != null) { p = Hap.join(config, p); config = null; }
-                sink.video(p, us, at);
+        private byte[] open(byte[] head, byte[] b, long n) throws GeneralSecurityException {
+            if (key != null) return Hap.chacha(false, key, Hap.nonce(n), headed ? head : null, b, 0, b.length);
+            for (String dir : new String[] {"Output", "Input"}) for (boolean h : new boolean[] {true, false}) try {
+                byte[] k = Hap.derive(secret, "DataStream-Salt" + id, "DataStream-" + dir + "-Encryption-Key"), r = Hap.chacha(false, k, Hap.nonce(n), h ? head : null, b, 0, b.length);
+                key = k;
+                headed = h;
+                log.line("the picture opens with the " + dir + " key" + (h ? ", header covered" : ""));
+                return r;
+            } catch (GeneralSecurityException ignored) { }
+            throw new GeneralSecurityException("no key opens the picture");
+        }
+
+        void read(DataInputStream in) throws Exception {
+            byte[] head = new byte[128], config = null;
+            long sealed = 0;
+            int seen = 0;
+            while (true) {
+                in.readFully(head);
+                long at = now();
+                ByteBuffer h = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN);
+                int n = h.getInt(0), kind = head[4] & 0xff;
+                if (n < 0 || n > 16 << 20) throw new IOException("a picture of " + n + " bytes");
+                byte[] b = new byte[n];
+                in.readFully(b);
+                if (seen++ < 6) log.line("mirror: kind " + kind + ", " + n + " bytes, header " + Hap.hex(head, kind == 1 ? 64 : 24) + (kind == 0 ? "" : ", " + Hap.hex(b, 48)));
+                sink.alive();
+                long us = micros(h.getLong(8));
+                if (kind == 1) {
+                    sink.size((int) h.getFloat(40), (int) h.getFloat(44), (int) h.getFloat(56), (int) h.getFloat(60));
+                    config = config(b);
+                } else if (kind == 0) {
+                    byte[] p;
+                    try { p = open(head, b, sealed); }
+                    catch (GeneralSecurityException e) { if (seen < 20) log.line("picture " + sealed + ": " + e); if (key == null && seen > 60) throw e; sealed++; continue; }
+                    sealed++;
+                    if (!marks(p)) { log.line("not H.264: " + Hap.hex(p, 24)); continue; }
+                    if (config != null) { p = Hap.join(config, p); config = null; }
+                    sink.video(p, us, at);
+                }
             }
         }
     }

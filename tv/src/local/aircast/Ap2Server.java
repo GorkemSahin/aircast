@@ -48,6 +48,10 @@ final class Ap2Server implements Closeable {
      *  internet, 38 sealed connection, 40 buffered sound, 41 PTP clock, 46 to 48 HomeKit pairing and without a PIN, 49 video links. */
     static final int[] FEATURES = {7, 9, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 33, 34, 38, 40, 41, 46, 47, 48, 49};
     static long features() { long f = 0; for (int b : FEATURES) f |= 1L << b; return f; }
+    /** While it mirrors, an iPhone hands over the video of an app if the TV says it can play videos. YouTube's have an address
+     *  that only the phone can open (mlhls://), so they fail. Without these the phone should leave the video in the mirrored picture.
+     *  A Mac is told the same as ever. */
+    private static final long VIDEOS = 1L << 33 | 1L << 34 | 1L << 49;
 
     private final String name, id, pi, psi;
     private final byte[] pk;
@@ -79,9 +83,9 @@ final class Ap2Server implements Closeable {
     int port() { return server.getLocalPort(); }
 
     /** What is announced for _airplay._tcp. */
-    Map<String, String> txt() {
+    Map<String, String> txt() { return txt(features()); }
+    private Map<String, String> txt(long f) {
         Map<String, String> t = new LinkedHashMap<>();
-        long f = features();
         t.put("acl", "0");
         t.put("deviceid", id);
         t.put("features", String.format("0x%X,0x%X", f & 0xffffffffL, f >>> 32));
@@ -100,8 +104,8 @@ final class Ap2Server implements Closeable {
         return t;
     }
 
-    private Map<String, Object> info() {
-        return map("deviceID", id, "macAddress", id, "features", features(), "statusFlags", 4L, "model", "AirCast", "manufacturer", "AirCast", "name", name,
+    private Map<String, Object> info(long features) {
+        return map("deviceID", id, "macAddress", id, "features", features, "statusFlags", 4L, "model", "AirCast", "manufacturer", "AirCast", "name", name,
             "pi", pi, "psi", psi, "pk", pk, "protocolVersion", "1.1", "sourceVersion", "377.40.00", "sdk", "AirPlay;2.0.2", "firmwareRevision", "1",
             "vv", 2L, "keepAliveLowPower", true, "keepAliveSendStatsAsBody", true, "initialVolume", 0.0,
             "playbackCapabilities", map("supportsInterstitials", false, "supportsFPSSecureStop", false, "supportsUIForAudioOnlyContent", false),
@@ -137,7 +141,7 @@ final class Ap2Server implements Closeable {
         final ExecutorService events = Executors.newSingleThreadExecutor();
         Hap hap;
         byte[] secret;
-        boolean sealNext, video;
+        boolean sealNext, video, phoneMirrors;
         Ap2Mirror mirror;
         volatile Wire eventWire;
         int eventSeq;
@@ -184,8 +188,9 @@ final class Ap2Server implements Closeable {
             Map<?, ?> body = in instanceof Map ? (Map<?, ?>) in : Collections.emptyMap();
             boolean paired = secret != null;
             if (what.equals("GET /info") || what.equals("POST /info")) {
-                Map<String, Object> i = info();
-                if (body.get("qualifier") instanceof List && ((List<?>) body.get("qualifier")).contains("txtAirPlay")) i.put("txtAirPlay", txtBytes());
+                long can = phoneMirrors ? features() & ~VIDEOS : features();
+                Map<String, Object> i = info(can);
+                if (body.get("qualifier") instanceof List && ((List<?>) body.get("qualifier")).contains("txtAirPlay")) i.put("txtAirPlay", txtBytes(can));
                 out = i;
             } else if (what.equals("POST /pair-setup")) {
                 out = pairSetup(m);
@@ -230,9 +235,9 @@ final class Ap2Server implements Closeable {
             }
         }
 
-        byte[] txtBytes() {
+        byte[] txtBytes(long features) {
             byte[] all = new byte[0];
-            for (Map.Entry<String, String> e : txt().entrySet()) {
+            for (Map.Entry<String, String> e : txt(features).entrySet()) {
                 byte[] s = (e.getKey() + "=" + e.getValue()).getBytes(StandardCharsets.UTF_8);
                 all = Hap.join(all, new byte[] {(byte) s.length}, s);
             }
@@ -262,7 +267,7 @@ final class Ap2Server implements Closeable {
         Map<String, Object> setup(Map<?, ?> body) throws IOException {
             InetAddress me = socket.getLocalAddress();
             if (!(body.get("streams") instanceof List)) {
-                if (Boolean.TRUE.equals(body.get("isScreenMirroringSession"))) mirror();
+                if (Boolean.TRUE.equals(body.get("isScreenMirroringSession"))) { mirror(); phoneMirrors = "iPhone OS".equals(body.get("osName")); }
                 long time = body.get("timingPort") instanceof Number && mirror != null ? mirror.time(socket.getInetAddress(), ((Number) body.get("timingPort")).intValue()) : 0;
                 Map<String, Object> r = map("eventPort", (long) eventPort(), "timingPort", time);
                 if ("PTP".equals(body.get("timingProtocol"))) r.put("timingPeerInfo", map("Addresses", new ArrayList<>(Arrays.asList(me.getHostAddress().split("%")[0])), "ID", id));

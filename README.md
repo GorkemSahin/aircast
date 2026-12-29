@@ -22,7 +22,8 @@ You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 | AirPlay button in Photos on iPhone and Mac | Yes, wide and upright videos, with sound, pause and seeking |
 | Upright HDR (10-bit HEVC) videos | Yes, up to 720p at 30 fps. Larger ones lie on their side on Android 9, and are turned by the graphics chip on newer versions |
 | iPad | Not tested |
-| AirPlay button in other apps (YouTube, Safari) | Not tested |
+| AirPlay button in YouTube | No. Its videos have an address that only the phone can open |
+| AirPlay button in other apps (Safari) | Not tested |
 | Delay when mirroring | About 0.4 to 0.6 seconds. Good for video and photos, too much for games |
 | Music only, without the screen | No |
 | Netflix, Disney+ and other protected video | No |

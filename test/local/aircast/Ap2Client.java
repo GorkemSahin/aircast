@@ -10,7 +10,8 @@ import java.nio.file.*;
 import java.util.*;
 
 /** Plays the sender's part, to test the receiver without a Mac's or iPhone's own AirPlay.
- *  Ap2Client HOST PORT video.mp4 [seconds]     HOST "self" starts a receiver without a screen here. */
+ *  Ap2Client HOST PORT video.mp4 [seconds]     HOST "self" starts a receiver without a screen here.
+ *  Ap2Client self 0 resume                     checks that the picture comes back after a phone stopped mirroring to play a video. */
 public final class Ap2Client {
     static int seq;
     static Wire wire;
@@ -81,6 +82,7 @@ public final class Ap2Client {
         } catch (IOException e) { System.out.println("  events end " + e); } });
         et.setDaemon(true);
         et.start();
+        if (a[2].equals("resume")) { try { resume(self, host, K); System.exit(0); } catch (Exception e) { e.printStackTrace(); System.exit(1); } }
         if (a[2].endsWith(".bin")) { mirror(host, a[2], a.length > 3 ? Integer.parseInt(a[3]) : 15, K); System.exit(0); }
         ask("RECORD rtsp://x/1 RTSP/1.0", new byte[0]);
         ask("SETUP rtsp://x/1 RTSP/1.0", BPlist.write(map("streams", new ArrayList<>(Arrays.asList(map("type", 130L, "controlType", 1L, "clientTypeUUID", "A6B27562-B43A-4F2D-B75F-82391E250194"))))));
@@ -130,6 +132,38 @@ public final class Ap2Client {
         public double duration() { return 30; }
         public String state() { return st; }
         public void stop() { st = "stopped"; }
+    }
+
+    static long features() throws IOException { return (Long) ((Map<?, ?>) BPlist.read(ask("GET /info RTSP/1.0", new byte[0]).body)).get("features"); }
+
+    /** An iPhone ends the picture when an app plays a video, and starts it again in the same session with another number, so with another key. */
+    static void resume(Ap2Server self, String host, byte[] K) throws Exception {
+        java.util.concurrent.BlockingQueue<Integer> got = new java.util.concurrent.LinkedBlockingQueue<>();
+        self.mirrors = new Ap2Mirror.Sink() {
+            public void mirror(boolean on, Runnable hangUp) { }
+            public void size(int sw, int sh, int w, int h) { }
+            public void video(byte[] b, long at, long arrived) { got.add((int) b[5]); }
+            public void audio(byte[] b, long at, long arrived, int kind) { }
+            public void alive() { }
+            public void volume(float db) { }
+        };
+        long videos = 1L << 33 | 1L << 34 | 1L << 49, all = features();
+        if ((all & videos) != videos) throw new IllegalStateException("must be able to play videos");
+        for (String os : new String[] {"macOS", "iPhone OS"}) {
+            ask("SETUP rtsp://x/1 RTSP/1.0", BPlist.write(map("isScreenMirroringSession", true, "timingProtocol", "NTP", "osName", os)));
+            if (features() != (os.equals("macOS") ? all : all & ~videos)) throw new IllegalStateException("wrong features while " + os + " mirrors");
+        }
+        for (int i = 1; i <= 3; i++) {
+            long id = 0xF234567890ABCDEFL + i;
+            byte[] key = Hap.derive(K, "DataStream-Salt" + Long.toUnsignedString(id), "DataStream-Output-Encryption-Key"), picture = {0, 0, 0, 2, 0x65, (byte) i};
+            try (Socket t = new Socket(host, ((Long) stream(map("type", 110L, "streamConnectionID", id)).get("dataPort")).intValue())) {
+                byte[] head = java.nio.ByteBuffer.allocate(128).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(picture.length + 16).array();
+                t.getOutputStream().write(Hap.join(head, Hap.chacha(true, key, Hap.nonce(0), head, picture, 0, picture.length)));
+                Integer n = got.poll(3, java.util.concurrent.TimeUnit.SECONDS);
+                if (n == null || n != i) throw new IllegalStateException("picture stream " + i + " does not open");
+            }
+        }
+        System.out.println("RESUMED");
     }
 
     /** Sends a recording made by tools/make_replay.swift as a mirroring session. */
