@@ -18,8 +18,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * An AirPlay 2 receiver for videos that an app hands over: pairing without a PIN, a session, and a play queue.
@@ -37,7 +40,11 @@ final class Ap2Server implements Closeable {
         double duration();
         /** "loading", "playing", "paused" or "stopped" */
         String state();
+        /** From -30, almost silent, to 0, full. -144 is muted. */
+        void volume(float db);
         void stop();
+        /** A video that cannot even be tried, because only the sender can open its address. */
+        void refused();
     }
     interface Listener { void state(String s); void waiting(boolean on); void ended(); void failed(int code); }
     interface FairPlay { byte[] answer(byte[] request); }
@@ -62,6 +69,10 @@ final class Ap2Server implements Closeable {
     volatile Ap2Mirror.Sink mirrors;
     private final ServerSocket server;
     private final List<Session> open = Collections.synchronizedList(new ArrayList<Session>());
+    /** Held while a session takes the screen, so that two cannot do it at once. */
+    private final Object stage = new Object();
+    /** Whose video the player has. Nobody else may stop or steer it. */
+    private volatile Session plays;
     private volatile boolean closed;
 
     /** seed: 32 random bytes that stay the same for this device. */
@@ -132,6 +143,21 @@ final class Ap2Server implements Closeable {
         quietly(server);
         for (Session s : new ArrayList<>(open)) s.close();
     }
+
+    /** The person at the TV ends what is shown. Returns at once. */
+    void hangUp() {
+        new Thread(() -> {
+            for (Session s : new ArrayList<>(open)) {
+                if (!s.video && !s.mirrored) continue;
+                if (s == plays) {
+                    s.state("stopped");
+                    try { Thread.sleep(500); } catch (InterruptedException ignored) { }   // for the report to get out
+                }
+                s.close();
+            }
+        }, "hang up").start();
+    }
+
     private static void quietly(Closeable c) { if (c != null) try { c.close(); } catch (IOException ignored) { } }
 
     private final class Session implements Closeable, Listener {
@@ -141,8 +167,14 @@ final class Ap2Server implements Closeable {
         final ExecutorService events = Executors.newSingleThreadExecutor();
         Hap hap;
         byte[] secret;
-        boolean sealNext, video, phoneMirrors;
-        Ap2Mirror mirror;
+        boolean sealNext, phoneMirrors;
+        /** It has shown a video, or mirrored. */
+        volatile boolean video, mirrored;
+        volatile Ap2Mirror mirror;
+        /** Counted down when nothing of this session is on the screen any more. */
+        final CountDownLatch gone = new CountDownLatch(1);
+        /** The sender starts at its own level, often low. That counts as full, because the TV has its own volume control. */
+        float full = Float.NaN, level;
         volatile Wire eventWire;
         int eventSeq;
         long nextStream = 1;
@@ -166,11 +198,35 @@ final class Ap2Server implements Closeable {
 
         @Override public void close() {
             if (!open.remove(this)) return;
-            quietly(socket);
-            for (Closeable c : parts) quietly(c);
-            events.shutdownNow();
-            if (video) player.stop();
-            if (mirror != null) mirror.close();
+            try {
+                quietly(socket);
+                synchronized (parts) { for (Closeable c : parts) quietly(c); }
+                events.shutdownNow();
+                if (plays == this) player.stop();
+                Ap2Mirror m = mirror;
+                if (m != null) m.close();
+            } finally { gone.countDown(); }
+        }
+
+        /** The last one to start gets the screen; the one before is hung up first. Call it with stage held. */
+        private void take(boolean mirrors) throws IOException {
+            if (!open.contains(this)) throw new IOException("somebody else has the screen");
+            for (Session s : new ArrayList<>(open)) {
+                // One phone may use a connection for videos and another for mirroring. Those get along: see MainActivity.
+                boolean same = s.socket.getInetAddress().equals(socket.getInetAddress());
+                if (s == this || !(s.mirrored && (mirrors || !same) || s.video && !same)) continue;
+                log.line("HANGS UP " + s.socket.getRemoteSocketAddress() + ", " + socket.getRemoteSocketAddress() + " takes the screen");
+                s.close();
+                try { s.gone.await(6, TimeUnit.SECONDS); } catch (InterruptedException e) { throw new IOException(e); }
+            }
+            if (mirrors) mirrored = true; else video = true;
+        }
+
+        /** A part that ends with the session. */
+        private <T extends Closeable> T keep(T c) throws IOException {
+            synchronized (parts) { parts.add(c); }
+            if (!open.contains(this)) { c.close(); throw new IOException("the session is over"); }
+            return c;
         }
 
         void serve(Wire.Message m) throws IOException {
@@ -180,7 +236,8 @@ final class Ap2Server implements Closeable {
             boolean plist = m.body.length > 8 && new String(m.body, 0, 6, StandardCharsets.US_ASCII).equals("bplist");
             Object in = plist ? BPlist.read(m.body) : null;
             boolean quiet = path.equals("/feedback");
-            if (quiet && mirror != null) mirrors.alive();
+            Ap2Mirror shown = mirror;
+            if (quiet && shown != null) mirrors.alive();
             if (!quiet) log.line("> " + m.first + " " + m.head + (m.body.length == 0 ? "" : " " + (plist ? BPlist.text(in) : BPlist.text(m.body))));
             Object out = null;
             int code = 200;
@@ -205,15 +262,15 @@ final class Ap2Server implements Closeable {
                 type = "application/octet-stream";
             } else if (!paired) code = 470;   // everything else needs the sealed connection
             else if (f[0].equals("SETUP")) out = setup(body);
-            else if (f[0].equals("SET_PARAMETER") && mirror != null) {
+            else if (f[0].equals("SET_PARAMETER")) {
                 String s = new String(m.body, StandardCharsets.UTF_8).trim();
-                if (s.startsWith("volume:")) try { mirror.volume(Float.parseFloat(s.substring(7).trim())); } catch (NumberFormatException e) { log.line("volume? " + s); }
+                if (s.startsWith("volume:")) try { volume(Float.parseFloat(s.substring(7).trim())); } catch (NumberFormatException e) { log.line("volume? " + s); }
             }
             else if (f[0].equals("TEARDOWN")) {
-                if (video && !(body.get("streams") instanceof List)) player.stop();
+                if (plays == this && !(body.get("streams") instanceof List)) player.stop();
                 boolean picture = !(body.get("streams") instanceof List);
                 if (!picture) for (Object s : (List<?>) body.get("streams")) picture |= s instanceof Map && Long.valueOf(110).equals(((Map<?, ?>) s).get("type"));
-                if (picture && mirror != null) { mirror.close(); mirror = null; }
+                if (picture && shown != null) { shown.close(); mirror = null; }
             }
             else if (what.equals("POST /command")) { if (m.header("x-apple-streamid") != null) reports = m.header("x-apple-streamid"); command(body); }
             else if (what.equals("GET_PARAMETER ") || f[0].equals("GET_PARAMETER")) {
@@ -233,6 +290,13 @@ final class Ap2Server implements Closeable {
                 wire.seal(Hap.derive(secret, "Control-Salt", "Control-Write-Encryption-Key"), Hap.derive(secret, "Control-Salt", "Control-Read-Encryption-Key"));
                 log.line("PAIRED, the connection is sealed");
             }
+        }
+
+        void volume(float db) {
+            if (Float.isNaN(full) && db > -100) full = db;
+            level = db <= -100 ? db : Math.min(0, db - (Float.isNaN(full) ? 0 : full));
+            if (mirror != null) mirrors.volume(level);
+            if (plays == this) player.volume(level);
         }
 
         byte[] txtBytes(long features) {
@@ -288,20 +352,23 @@ final class Ap2Server implements Closeable {
             return map("streams", streams);
         }
 
-        Ap2Mirror mirror() {
-            if (mirror == null && mirrors != null) mirror = new Ap2Mirror(mirrors, log, secret, this::close);
-            return mirror;
+        Ap2Mirror mirror() throws IOException {
+            synchronized (stage) {
+                if (mirror == null && mirrors != null) {
+                    take(true);
+                    mirror = new Ap2Mirror(mirrors, log, secret, this::close);
+                }
+                return mirror;
+            }
         }
 
         /** The sender connects here, and gets our reports as requests. */
         int eventPort() throws IOException {
-            ServerSocket s = new ServerSocket(0);
-            parts.add(s);
+            ServerSocket s = keep(new ServerSocket(0));
             new Thread(() -> {
                 try {
-                    Socket c = s.accept();
+                    Socket c = keep(s.accept());
                     c.setTcpNoDelay(true);
-                    synchronized (parts) { parts.add(c); }
                     Wire w = new Wire(new BufferedInputStream(c.getInputStream()), c.getOutputStream());
                     w.seal(Hap.derive(secret, "Events-Salt", "Events-Read-Encryption-Key"), Hap.derive(secret, "Events-Salt", "Events-Write-Encryption-Key"));
                     log.line("EVENTS connected");
@@ -314,11 +381,9 @@ final class Ap2Server implements Closeable {
         }
 
         int drainTcp(String what) throws IOException {
-            ServerSocket s = new ServerSocket(0);
-            parts.add(s);
+            ServerSocket s = keep(new ServerSocket(0));
             new Thread(() -> {
-                try (Socket c = s.accept()) {
-                    synchronized (parts) { parts.add(c); }
+                try (Socket c = keep(s.accept())) {
                     byte[] b = new byte[65536];
                     long all = 0;
                     log.line(what + " connected");
@@ -330,8 +395,7 @@ final class Ap2Server implements Closeable {
         }
 
         int drainUdp(String what) throws IOException {
-            DatagramSocket s = new DatagramSocket(0);
-            parts.add(s);
+            DatagramSocket s = keep(new DatagramSocket(0));
             new Thread(() -> {
                 byte[] b = new byte[4096];
                 int n = 0;
@@ -357,18 +421,18 @@ final class Ap2Server implements Closeable {
             switch (type) {
                 case "insertPlayQueueItem": {
                     String url = String.valueOf(it.get("Content-Location"));
-                    if (video && player.state() != null && item != null && !"stopped".equals(player.state())) log.line("note: replaces the item that plays now");
+                    synchronized (stage) { take(false); plays = this; }
                     item = String.valueOf(it.get("uuid"));
-                    video = true;
                     send(map("type", "notification", "name", "currentItemChanged", "reason", "ReasonAddToPlayQueue", "itemCurrent", map("uuid", item)));
                     send(map("type", "playbackState", "name", "loading"));
-                    if (!url.startsWith("http://") && !url.startsWith("https://")) { log.line("NOT A WEB ADDRESS " + url); failed(-60009); break; }
+                    if (!url.startsWith("http://") && !url.startsWith("https://")) { log.line("NOT A WEB ADDRESS " + url); failed(-60009); player.refused(); break; }
+                    player.volume(level);
                     player.load(item, url, seconds(it.get("Start-Position")), this);
                     break;
                 }
-                case "setRate": if (m.get("rate") instanceof Number) player.rate(((Number) m.get("rate")).doubleValue()); break;
+                case "setRate": if (plays == this && m.get("rate") instanceof Number) player.rate(((Number) m.get("rate")).doubleValue()); break;
                 case "seek": {
-                    player.seek(seconds(m.get("time")));
+                    if (plays == this) player.seek(seconds(m.get("time")));
                     if (m.get("messageID") != null) send(map("type", "seek", "kind", "response", "messageID", m.get("messageID"), "item", map("uuid", item), "finished", true));
                     break;
                 }
@@ -378,7 +442,12 @@ final class Ap2Server implements Closeable {
                     send(map("info", i, "kind", "response", "type", "playbackInfo", "messageID", m.get("messageID") == null ? 0L : m.get("messageID")));
                     break;
                 }
-                case "removePlayQueueItem": case "removeAllPlayQueueItems": case "stop": player.stop(); break;
+                case "removePlayQueueItem": {   // often the one before, when the next is already here
+                    Object which = it.get("uuid") != null ? it.get("uuid") : m.get("uuid");
+                    if (plays == this && (which == null || which.equals(item))) player.stop();
+                    break;
+                }
+                case "removeAllPlayQueueItems": case "stop": if (plays == this) player.stop(); break;
                 default: break;   // all of them are in the log
             }
         }
@@ -391,12 +460,13 @@ final class Ap2Server implements Closeable {
         Map<String, Object> time(double s) { return map("value", Math.round(s * 1000), "timescale", 1000L, "flags", 1L, "epoch", 0L); }
 
         Map<String, Object> playback() {
-            String state = player.state();
-            double d = player.duration();
+            boolean mine = plays == this;
+            String state = mine ? player.state() : "stopped";
+            double d = mine ? player.duration() : 0;
             Map<String, Object> whole = map("start", time(0), "duration", time(d));
             List<Object> range = d > 0 ? new ArrayList<Object>(Collections.singletonList(whole)) : new ArrayList<>();
             boolean ready = !state.equals("loading");
-            return map("rate", state.equals("playing") ? 1L : 0L, "readyToPlay", ready, "playbackLikelyToKeepUp", ready, "position", time(player.position()),
+            return map("rate", state.equals("playing") ? 1L : 0L, "readyToPlay", ready, "playbackLikelyToKeepUp", ready, "position", time(mine ? player.position() : 0),
                 "duration", time(d), "seekableTimeRanges", range, "loadedTimeRanges", new ArrayList<>(), "playbackState", state, "isPlayingAtLive", false, "forInterstitial", false);
         }
 
@@ -423,7 +493,7 @@ final class Ap2Server implements Closeable {
         void send(Map<String, Object> event) {
             byte[] b = BPlist.write(map("params", map("data", BPlist.write(event))));
             String text = BPlist.text(event);
-            if (!events.isShutdown()) events.execute(() -> {
+            try { events.execute(() -> {
                 Wire w = eventWire;
                 for (int i = 0; w == null && i < 20; i++) { try { Thread.sleep(50); } catch (InterruptedException e) { return; } w = eventWire; }
                 log.line((w == null ? "LOST EVENT " : "event ") + text);
@@ -433,7 +503,7 @@ final class Ap2Server implements Closeable {
                 h.put("X-Apple-StreamID", reports);
                 h.put("Content-Type", "application/x-apple-binary-plist");
                 try { w.write("POST /command RTSP/1.0", h, b); } catch (IOException e) { log.line("event not sent " + e); }
-            });
+            }); } catch (RejectedExecutionException ignored) { }   // the session is over
         }
     }
 }

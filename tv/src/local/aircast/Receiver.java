@@ -5,6 +5,7 @@ import android.net.nsd.NsdServiceInfo;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import java.io.File;
@@ -22,6 +23,8 @@ final class Receiver {
         void playing(int w, int h);
         void idle();
         void problem(String text);
+        /** Like problem(), but only for some seconds, and not over a picture. */
+        void notice(String english, String turkish);
     }
     private static final int VIDEO_BUFFER_MS = 200, SILENT_MS = 15_000;
     /** An iPhone repeats a still 1080p picture in 138 to 140 bytes. */
@@ -70,6 +73,13 @@ final class Receiver {
 
     void open() { server.post(this::begin); }
     void close() { server.post(this::end); }
+    /** The picture broke, and the phone cannot be asked to begin it again. */
+    private void broken() { server.post(() -> {
+        if (!started) return;
+        end();
+        begin();
+        screen.notice("The picture stopped. Please connect again.", "Görüntü durdu. Lütfen yeniden bağlan.");
+    }); }
     private void restart() { server.post(() -> { if (started) { end(); begin(); } }); }
 
     private void begin() {
@@ -101,7 +111,7 @@ final class Receiver {
 
     /** The phone reports every two seconds. If it went away without a word, start again, or the TV would stay on the last picture. */
     private void watch() {
-        if (mirroring && System.currentTimeMillis() - lastAlive > SILENT_MS) {
+        if (mirroring && SystemClock.elapsedRealtime() - lastAlive > SILENT_MS) {
             Log.w("AirCast", "the phone is gone");
             restart();
         } else server.postDelayed(this::watch, 5000);
@@ -130,7 +140,7 @@ final class Receiver {
     }
 
     private void onClient(String model) { Log.i("AirCast", "connected: " + model); }
-    void onAlive() { lastAlive = System.currentTimeMillis(); }
+    void onAlive() { lastAlive = SystemClock.elapsedRealtime(); }   // the time of day can jump
     private void onLost() { restart(); }
 
     /** Ends an AirPlay 2 session that mirrors; null if there is none. The older kind is ended by stop(). */
@@ -148,7 +158,7 @@ final class Receiver {
 
     void onMirror(boolean on) {
         Log.i("AirCast", "mirroring " + on);
-        lastAlive = System.currentTimeMillis();
+        lastAlive = SystemClock.elapsedRealtime();
         if (on) { clock = new Clock(); mirroring = true; return; }
         mirroring = false;
         closeVideo();
@@ -191,13 +201,13 @@ final class Receiver {
             try {
                 video = new VideoOut("video/avc", width, height, VIDEO_BUFFER_MS, clock, s, new VideoOut.Events() {
                     public void size(int w, int h) { screen.playing(w, h); }
-                    public void failed() { restart(); }
+                    public void failed() { broken(); }
                 });
                 videoW = width;
                 videoH = height;
             } catch (Exception e) {
                 Log.e("AirCast", "no decoder", e);
-                restart();
+                broken();
                 return;
             }
         }
@@ -235,9 +245,10 @@ final class Receiver {
     }
 
     /** From -30, almost silent, to 0, full. -144 is muted. */
+    static float gain(float db) { return db <= -100 ? 0 : (float) Math.pow(10, Math.min(0, db) / 20); }
     private void onVolume(float db) {
         synchronized (soundLock) {
-            volume = db <= -100 ? 0 : (float) Math.pow(10, Math.min(0, db) / 20);
+            volume = gain(db);
             if (audio != null) audio.volume(volume);
         }
     }

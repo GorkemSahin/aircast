@@ -131,7 +131,9 @@ public final class Ap2Client {
         public double position() { return 1; }
         public double duration() { return 30; }
         public String state() { return st; }
+        public void volume(float db) { }
         public void stop() { st = "stopped"; }
+        public void refused() { }
     }
 
     static long features() throws IOException { return (Long) ((Map<?, ?>) BPlist.read(ask("GET /info RTSP/1.0", new byte[0]).body)).get("features"); }

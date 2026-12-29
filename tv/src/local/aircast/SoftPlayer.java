@@ -1,6 +1,5 @@
 package local.aircast;
 
-import android.media.MediaDataSource;
 import android.os.Handler;
 import android.view.Choreographer;
 import android.view.Display;
@@ -19,6 +18,13 @@ final class SoftPlayer {
     private boolean play, over, gone;
     /** The picture is not ready yet after the start or a seek; the sound waits for it. */
     private boolean waits = true;
+    /** The network is too slow: everything stands still until there is enough again. */
+    private boolean starved;
+    private long stuckAt;   // when a reader was last seen waiting
+    /** Begin again with this many seconds in store. */
+    private static final double STORE = 3;
+    private final CachedSource source;
+    private final Consumer<Boolean> starves;
 
     // the clock: runs on its own and is led by the sound, whose answers jump a little
     private double base;
@@ -28,8 +34,8 @@ final class SoftPlayer {
     /** Makes the picture's part. The first runs whenever it is ready to begin. */
     interface Maker { Pictures make(Pictures.Clock clock, Runnable ready); }
 
-    SoftPlayer(Handler h, Display screen, Maker maker, MediaDataSource source, Edits edits, double start, double duration, boolean hasSound, Consumer<String> state, Runnable begins, Runnable ended) {
-        this.h = h; this.screen = screen; this.begins = begins; this.duration = duration; this.state = state; this.ended = ended; base = start;
+    SoftPlayer(Handler h, Display screen, Maker maker, CachedSource source, Edits edits, double start, double duration, boolean hasSound, Consumer<String> state, Consumer<Boolean> starves, Runnable begins, Runnable ended) {
+        this.h = h; this.screen = screen; this.begins = begins; this.duration = duration; this.state = state; this.ended = ended; this.source = source; this.starves = starves; base = start;
         sound = hasSound ? new SoftSound(source, edits, start) : null;
         video = maker.make(this::now, () -> h.post(this::ready));
         h.post(this::tick);
@@ -38,7 +44,7 @@ final class SoftPlayer {
     void play(boolean yes) {
         play = yes;
         if (over || gone) return;
-        if (yes && !waits) begin();
+        if (yes && !waits && !starved) begin();
         else if (!yes) { hold(); state.accept("paused"); }
     }
 
@@ -51,9 +57,11 @@ final class SoftPlayer {
         if (sound != null) sound.seek(s);
     }
 
+    void volume(float v) { if (sound != null) sound.volume(v); }
+
     void release() { gone = true; hold(); if (sound != null) sound.stop(); video.stop(); }
 
-    private void ready() { if (!waits || gone) return; waits = false; begins.run(); if (play) begin(); }
+    private void ready() { if (!waits || gone) return; waits = false; begins.run(); if (play && !starved) begin(); }
 
     private void begin() {
         synchronized (this) {
@@ -91,6 +99,17 @@ final class SoftPlayer {
 
     private void tick() {
         if (gone) return;
+        double stuck = source.stuck();
+        if (stuck > 0) stuckAt = System.nanoTime();
+        if (!starved && !over && stuck > (waits ? 1 : .4)) {
+            starved = true;
+            hold();
+            starves.accept(true);
+        } else if (starved && (source.ahead((long) (source.getSize() / Math.max(1, duration) * STORE)) || System.nanoTime() - stuckAt > 15_000_000_000L)) {
+            starved = false;
+            starves.accept(false);
+            if (play && !waits && !over) begin();
+        }
         if (!over && now() >= duration - .001 && !waits && play) { over = true; hold(); ended.run(); }
         if (ticks++ % 10 == 0) Choreographer.getInstance().postFrameCallback(n -> video.refreshes((n - screen.getAppVsyncOffsetNanos()) / 1e9, 1 / (double) screen.getRefreshRate()));
         h.postDelayed(this::tick, 100);

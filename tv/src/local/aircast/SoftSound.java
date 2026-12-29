@@ -36,6 +36,10 @@ final class SoftSound {
         return f.getString(MediaFormat.KEY_MIME).startsWith("audio/") && new MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(f) != null;
     }
 
+    /** From 0, silent, to 1. */
+    synchronized void volume(float v) { volume = v; if (track != null) track.setVolume(v); }
+    private float volume = 1;
+
     synchronized void play() { playing = true; playedAt = System.nanoTime(); told = false; if (track != null) track.play(); }
     synchronized void pause() { playing = false; if (track != null) track.pause(); }
     synchronized void seek(double s) { target = s; wanted++; drop(); notifyAll(); }
@@ -158,6 +162,7 @@ final class SoftSound {
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(hz).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setBufferSizeInBytes(Math.max(least, hz * 2 * channels * 3 / 10)).build();
+        track.setVolume(volume);
         rate = hz;
         from = pts;
         written = soundFrames = 0;

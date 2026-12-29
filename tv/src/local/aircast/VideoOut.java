@@ -12,6 +12,8 @@ import java.util.ArrayDeque;
 import java.util.Iterator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 /**
@@ -29,6 +31,7 @@ final class VideoOut {
     private final Clock clock;
     /** Room for the decoder on top of the buffer. It keeps 3 frames, and at 17 Mbps a real iPhone stream needed 300 ms. */
     private static final int DECODER_MS = 400;
+    private static final long STUCK_NS = 3_000_000_000L;
     private final int bufferMs;
     private final HandlerThread cb = new HandlerThread("rendered");
     private final HandlerThread present = new HandlerThread("present", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
@@ -39,6 +42,10 @@ final class VideoOut {
     private final LinkedBlockingQueue<In> waiting = new LinkedBlockingQueue<>();
     private final ConcurrentHashMap<Long, Boolean> unchanged = new ConcurrentHashMap<>();
     private volatile boolean running = true;
+    /** Pictures that went into the decoder since the last one came out, and when that was. */
+    private final AtomicInteger unanswered = new AtomicInteger();
+    private volatile long answered = System.nanoTime();
+    private final AtomicBoolean failed = new AtomicBoolean();
 
     private static final class In {
         final byte[] data; final long pts; final boolean key, still;
@@ -90,7 +97,11 @@ final class VideoOut {
                 long us = clock.toTv(f.pts) + bufferMs * 1000L - Clock.now();
                 if (us > 0) LockSupport.parkNanos(Math.min(us, bufferMs * 1000L) * 1000);
                 int i = -1;
-                while (running && i < 0) i = codec.dequeueInputBuffer(50_000);
+                for (long from = System.nanoTime(); running && i < 0; ) {
+                    i = codec.dequeueInputBuffer(50_000);
+                    long now = System.nanoTime();
+                    if (i < 0 && now - from > STUCK_NS && now - answered > STUCK_NS) throw new IllegalStateException("takes no more pictures");
+                }
                 if (!running) return;
                 ByteBuffer in = codec.getInputBuffer(i);
                 if (in.capacity() < f.data.length) throw new IllegalStateException("frame of " + f.data.length + " bytes is too big");
@@ -98,6 +109,8 @@ final class VideoOut {
                 in.put(f.data);
                 if (f.still) unchanged.put(f.pts, true);
                 codec.queueInputBuffer(i, 0, f.data.length, f.pts, f.key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                // It can break without an error. It may keep a few pictures while nothing moves, but not this many.
+                if (unanswered.incrementAndGet() > 40 && System.nanoTime() - answered > STUCK_NS) throw new IllegalStateException("gives no pictures");
             }
         } catch (InterruptedException ignored) {
         } catch (IllegalStateException e) { fail("feed", e); }
@@ -117,6 +130,8 @@ final class VideoOut {
                     events.size(w, h);
                 }
                 if (i < 0) continue;
+                answered = System.nanoTime();
+                unanswered.set(0);
                 Trace.log('D', info.presentationTimeUs, Clock.now(), 0, 0);
                 boolean still = unchanged.remove(info.presentationTimeUs) != null;
                 synchronized (ready) { ready.add(new Out(i, info.presentationTimeUs, still, pacer.soonest())); }
@@ -152,7 +167,7 @@ final class VideoOut {
     }
 
     private void fail(String where, Exception e) {
-        if (!running) return;
+        if (!running || failed.getAndSet(true)) return;
         Log.w("AirCast", where + " stopped", e);
         events.failed();
     }

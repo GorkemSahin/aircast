@@ -60,7 +60,10 @@ final class Ap2Mirror implements Closeable {
     int video(Map<?, ?> stream) throws IOException {
         String id = Long.toUnsignedString(((Number) stream.get("streamConnectionID")).longValue());
         ServerSocket s = keep(new ServerSocket(0));
-        if (!on) { on = true; sink.mirror(true, hangUp); }
+        synchronized (this) {   // or it could begin after close() has ended it
+            if (closed) throw new IOException("the session is over");
+            if (!on) { on = true; sink.mirror(true, hangUp); }
+        }
         start("mirror", () -> { try (Socket c = keep(s.accept())) { log.line("mirror connected"); new Picture(id).read(new DataInputStream(new java.io.BufferedInputStream(c.getInputStream(), 1 << 18))); log.line("mirror closed"); } });
         return s.getLocalPort();
     }
@@ -168,13 +171,6 @@ final class Ap2Mirror implements Closeable {
             try { s.open(b, n); log.line("the sound opens with key " + k + " of " + keys.size() + ", " + s); return s; } catch (GeneralSecurityException ignored) { }
         }
         return null;
-    }
-
-    private float full = Float.NaN;
-    /** The phone starts at its own level, often low. That counts as full, because the TV has its own volume control. */
-    void volume(float db) {
-        if (Float.isNaN(full) && db > -100) full = db;
-        sink.volume(db <= -100 ? db : Math.min(0, db - (Float.isNaN(full) ? 0 : full)));
     }
 
     private volatile long syncRtp, syncUs;

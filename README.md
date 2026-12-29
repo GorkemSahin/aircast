@@ -55,6 +55,20 @@ For a Mac there is also [MacCast](https://github.com/GorkemSahin/maccast), which
 2. Open a video, for example in Photos, and tap or click the **AirPlay** button. On an iPhone it can be in the share menu.
 3. Choose your TV. It gets the video itself, so it plays in its own quality.
 
+If the network is too slow, the video waits and goes on when there is enough again. If the network drops out, it goes on where it was, unless nothing comes for a minute.
+
+## The TV's remote control
+
+| Button | While a video plays |
+|---|---|
+| OK, or play and pause | Pauses and plays |
+| Left and right | Jumps 10 seconds. Hold it to go on |
+| Back | Ends the video or the mirroring. Press it again to close AirCast |
+
+## Two phones at once
+
+The last one to start gets the screen. The one before is disconnected.
+
 ## Build
 
 There is no ready-made download yet. The scripts are for macOS. You need a JDK, `adb`, and the Android SDK (build tools and one platform).
@@ -108,7 +122,7 @@ These were measured on the TV above. They may help if you write something simila
 - **A receiver must say it is a TV.** Without `at=1` in its Bonjour record, an AirPlay 2 receiver with an unknown model name is taken for a loudspeaker.
 - **Android 14 can refuse the name.** Its service discovery wants a name that no other service of the device has, even of another kind, and the TV remote service already has the device's name. No error reaches the app. AirCast adds a space at the end that is not seen.
 - **The video layer may not turn a picture, and not say so.** The projector's layer takes `KEY_ROTATION` without an error and shows the picture lying and squeezed. A screenshot looks right, because the graphics chip draws it. Only the log of the display hardware tells. AirCast lets the graphics chip turn the picture.
-- **A decoder can fail now and then.** The projector's decoders sometimes break at the start of a video that plays well the next time. They may give an error, or take every picture and give none back. AirCast tries again, up to two times.
+- **A decoder can fail now and then.** The projector's decoders sometimes break at the start of a video that plays well the next time. They may give an error, or take every picture and give none back. AirCast tries again, up to two times. While mirroring it cannot, because the phone cannot be asked to begin again. It ends the session and says so.
 - **The display service of Android can crash.** On the projector it did so while it cleared away the pictures of an earlier video, and Android's screen started anew. On Android 14 and later AirCast gives every video a new layer, so that old pictures are not in the way. Taking screenshots while a video plays may also set it off there.
 - **Some devices call an iPhone's HDR video Dolby Vision and have no decoder for it.** It is HEVC with extra notes. AirCast plays it as HEVC.
 

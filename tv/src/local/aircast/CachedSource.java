@@ -23,8 +23,17 @@ final class CachedSource extends MediaDataSource {
     private final int[] filled;
     private final boolean[] busy;
     private long at;
-    private int errors;
-    private boolean closed;
+    private int refused;
+    private boolean closed, lost;
+    /** How many readers wait for data, and since when there has been at least one. */
+    private int waiting;
+    private long since;
+    private long came = System.nanoTime();   // the last data
+    /** Give up when nothing has come for so long. A Wi-Fi that drops out is back sooner. */
+    private static final long GIVE_UP_NS = 60_000_000_000L, NEVER_CAME_NS = 15_000_000_000L;
+    private boolean some;
+    /** Runs once, on any thread, when the rest of the file will not come. A reader may take that for the end of the video. */
+    volatile Runnable onLost;
     private final long began = System.nanoTime();
 
     /** Null if the server cannot send parts of the file, or the file does not fit here. Waits for the server. */
@@ -77,6 +86,7 @@ final class CachedSource extends MediaDataSource {
 
     private void fetch() {
         byte[] b = new byte[65536];
+        int failed = 0;
         while (true) {
             int k;
             long from;
@@ -91,7 +101,11 @@ final class CachedSource extends MediaDataSource {
             boolean ok = false;
             try {
                 c = ask(url, from, (long) k * BLOCK + length(k) - 1);
-                if (c.getResponseCode() != 206) throw new IOException("answer " + c.getResponseCode());
+                int code = c.getResponseCode();
+                if (code != 206) {
+                    if (code >= 400 && code < 500) synchronized (this) { refused++; }   // the address is no longer good
+                    throw new IOException("answer " + code);
+                }
                 try (InputStream in = c.getInputStream()) {
                     for (int n; (n = in.read(b)) > 0; ) synchronized (this) {
                         if (closed) return;
@@ -99,6 +113,8 @@ final class CachedSource extends MediaDataSource {
                         store.seek((long) k * BLOCK + filled[k]);
                         store.write(b, 0, n);
                         filled[k] += n;
+                        came = System.nanoTime();
+                        some = true;
                         notifyAll();
                     }
                 }
@@ -109,12 +125,12 @@ final class CachedSource extends MediaDataSource {
             } finally {
                 synchronized (this) {
                     busy[k] = false;
-                    errors = ok ? 0 : errors + 1;
+                    if (ok) refused = 0;
                     notifyAll();
                 }
             }
-            if (!ok) try { Thread.sleep(300); } catch (InterruptedException e) { return; }
-            else done();
+            if (!ok) try { Thread.sleep(++failed < 5 ? 300 : 1000); } catch (InterruptedException e) { return; }
+            else { failed = 0; done(); }
         }
     }
 
@@ -130,14 +146,40 @@ final class CachedSource extends MediaDataSource {
         int k = (int) (position / BLOCK), in = (int) (position % BLOCK);
         at = position;
         notifyAll();
-        while (!closed && filled[k] <= in) {
-            if (errors > 12) throw new IOException("the server does not answer");
-            try { wait(1000); } catch (InterruptedException e) { throw new IOException("interrupted"); }
+        if (filled[k] <= in) {
+            long began = System.nanoTime();
+            if (waiting++ == 0) since = began;
+            try {
+                while (!closed && filled[k] <= in) {
+                    if (!lost && (refused > 12 || System.nanoTime() - Math.max(came, began) > (some ? GIVE_UP_NS : NEVER_CAME_NS))) {
+                        lost = true;
+                        Runnable r = onLost;
+                        if (r != null) r.run();
+                    }
+                    if (lost) throw new IOException("the server does not answer");
+                    wait(1000);
+                }
+            } catch (InterruptedException e) { throw new IOException("interrupted");
+            } finally { waiting--; }
         }
         if (closed) throw new IOException("closed");
         store.seek(position);
         int got = store.read(buffer, offset, Math.min(n, filled[k] - in));
         return got;
+    }
+    synchronized boolean lost() { return lost; }
+    /** For how many seconds a reader has been waiting; 0 if none is. */
+    synchronized double stuck() { return waiting == 0 ? 0 : (System.nanoTime() - since) / 1e9; }
+    /** Whether the next bytes from the place that is being read are here. */
+    synchronized boolean ahead(long bytes) {
+        if (waiting > 0) return false;
+        long end = Math.min(size, at + Math.min(bytes, (AHEAD - 2L) * BLOCK));
+        for (long p = at; p < end; ) {
+            int k = (int) (p / BLOCK);
+            if (filled[k] < length(k) && (long) k * BLOCK + filled[k] < end) return false;
+            p = (k + 1L) * BLOCK;
+        }
+        return true;
     }
     @Override public long getSize() { return size; }
     /** The readers call this when they are done. There are several, one after the other, so it does nothing. */
