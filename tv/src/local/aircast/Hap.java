@@ -35,14 +35,21 @@ final class Hap {
     /** Known once the sender's proof was right. */
     byte[] key;
 
-    Hap(String pin) { this(pin, random(16), new BigInteger(1, random(32))); }
+    Hap(String pin) { this(pin, random(16), null); }
+    /** b: our secret number, or null for a random one. */
     Hap(String pin, byte[] salt, BigInteger b) {
         this.salt = salt;
-        this.b = b;
         BigInteger x = new BigInteger(1, sha(salt, sha(USER, ":".getBytes(StandardCharsets.US_ASCII), pin.getBytes(StandardCharsets.US_ASCII))));
         v = G.modPow(x, N);
         BigInteger k = new BigInteger(1, sha(pad(N), pad(G)));
-        B = k.multiply(v).add(G.modPow(b, N)).mod(N);
+        // An iPhone's proof did not fit when our public number began with a zero byte, which one in 256 does. So take another then.
+        BigInteger mine, open;
+        do {
+            mine = b != null ? b : new BigInteger(1, random(32));
+            open = k.multiply(v).add(G.modPow(mine, N)).mod(N);
+        } while (b == null && pad(open)[0] == 0);
+        this.b = mine;
+        B = open;
         publicKey = pad(B);
     }
 
@@ -50,14 +57,25 @@ final class Hap {
     byte[] proof(byte[] theirs, byte[] proof) {
         BigInteger A = new BigInteger(1, theirs);
         if (theirs.length > 384 || A.compareTo(N) >= 0 || A.signum() == 0) return null;
-        BigInteger u = new BigInteger(1, sha(pad(A), publicKey));
-        byte[] K = sha(bytes(A.multiply(v.modPow(u, N)).modPow(b, N)));
         byte[] hn = sha(bytes(N)), hg = sha(bytes(G));
         for (int i = 0; i < hn.length; i++) hn[i] ^= hg[i];
-        byte[] want = sha(hn, sha(USER), salt, bytes(A), bytes(B), K);
-        if (!MessageDigest.isEqual(want, proof)) return null;
-        key = K;
-        return sha(bytes(A), want, K);
+        // Zero bytes at the start of a number: some senders hash them and some leave them out. Only then the ways differ.
+        for (byte[] forU : ways(A)) {
+            BigInteger u = new BigInteger(1, sha(forU, publicKey));
+            for (byte[] S : ways(A.multiply(v.modPow(u, N)).modPow(b, N))) for (byte[] a : ways(A)) {
+                byte[] K = sha(S), want = sha(hn, sha(USER), salt, a, bytes(B), K);
+                if (!MessageDigest.isEqual(want, proof)) continue;
+                key = K;
+                return sha(a, want, K);
+            }
+        }
+        return null;
+    }
+
+    /** With the zero bytes at the start and without them; one way if there are none. */
+    private static byte[][] ways(BigInteger i) {
+        byte[] full = pad(i);
+        return full[0] == 0 ? new byte[][] {full, bytes(i)} : new byte[][] {full};
     }
 
     private static byte[] bytes(BigInteger i) {
