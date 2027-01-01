@@ -21,7 +21,7 @@ You need no Apple TV, no app on the iPhone, no cable, no account and no cloud.
 | Mac screen mirroring | Yes, 1080p up to 60 fps, with sound. Tested with macOS 27 on an M1 MacBook Air |
 | AirPlay button in Photos on iPhone and Mac | Yes, wide and upright videos, with sound, pause and seeking |
 | Upright HDR (10-bit HEVC) videos | Yes, up to 720p at 30 fps. Larger ones lie on their side on Android 9, and are turned by the graphics chip on newer versions |
-| One window or app of a Mac, or the TV as an extra screen | Not tested yet. If the Mac sends an empty picture, the TV says so |
+| One window of a Mac, or the TV as an extra screen | Yes. Tested with macOS 27. VLC in full screen does not work as a window, see [Questions](#questions) |
 | iPad | Not tested |
 | AirPlay button in YouTube | No. Its videos have an address that only the phone can open |
 | AirPlay button in other apps (Safari) | Not tested |
@@ -136,6 +136,8 @@ These were measured on the TV above. They may help if you write something simila
 **A video app shows a black picture.** The video is protected. AirCast cannot show it.
 
 **The TV says that the picture is empty.** The Mac is connected but sends only black. Choose a window or the entire screen in its Screen Mirroring menu. Protected videos always stay black.
+
+**I share a VLC window, and it turns black in full screen.** VLC hides its window and opens a new one for full screen, so the Mac has nothing left to share. The sound goes on. Share the entire screen, or use the TV as an extra screen. AirCast cannot change this.
 
 **The AirPlay button of an app does not work.** It is tested with Photos on iPhone and Mac. Try Screen Mirroring instead, and please open an issue.
 
