@@ -75,6 +75,7 @@ public final class TwoSenders {
             public void video(byte[] b, long at, long arrived) { }
             public void audio(byte[] b, long at, long arrived, int kind) { }
             public void alive() { }
+            public void blank(boolean on) { }
             public void volume(float db) { calls.add("mirror volume " + db); }
         };
         String one = "127.0.0.1", two = "::1";

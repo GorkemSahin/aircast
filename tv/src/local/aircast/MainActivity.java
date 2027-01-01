@@ -180,6 +180,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void idle() { if (mirrors) { mirrors = false; MainActivity.this.idle(); } }
             public void problem(String text) { MainActivity.this.problem(text); }
             public void notice(String english, String turkish) { MainActivity.this.notice(english, turkish); }
+            public void blank(boolean on) { MainActivity.this.blank(on); }
         }, (NsdManager) getSystemService(NSD_SERVICE), deviceName(), a, new File(getFilesDir(), "airplay.pem"), trace, false);
         receiver.open();
         if (ap2 != null) ap2.mirrors = receiver.ap2;
@@ -443,6 +444,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public void problem(String text) { runOnUiThread(() -> { awake(); label.setText(text); idle.setVisibility(View.VISIBLE); }); }
+
+    /** A black screen looks like a failed connection. A Mac sends one until a window is chosen, and for protected videos. */
+    @Override public void blank(boolean on) {
+        runOnUiThread(() -> {
+            if (!mirrors || resting) return;   // it ended by now
+            if (on) label.setText(words("Connected, but the picture is empty. On a Mac, choose a window or Entire Screen. Protected videos cannot be shown.",
+                    "Bağlandı ama görüntü boş geliyor. Mac'te bir pencere ya da tüm ekranı seç. Korumalı videolar gösterilemez."));
+            idle.setVisibility(on ? View.VISIBLE : View.GONE);
+        });
+    }
 
     @Override public void busy(boolean on) {
         runOnUiThread(() -> {

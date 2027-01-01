@@ -25,6 +25,8 @@ final class Receiver {
         void problem(String text);
         /** Like problem(), but only for some seconds, and not over a picture. */
         void notice(String english, String turkish);
+        /** The sender's picture is empty: say so instead of showing black. */
+        void blank(boolean on);
     }
     private static final int VIDEO_BUFFER_MS = 200, SILENT_MS = 15_000;
     /** An iPhone repeats a still 1080p picture in 138 to 140 bytes. */
@@ -153,6 +155,7 @@ final class Receiver {
         public void video(byte[] b, long at, long arrived) { onVideo(b, at, arrived, false); }
         public void audio(byte[] b, long at, long arrived, int kind) { onAudio(b, at, arrived, kind); }
         public void alive() { onAlive(); }
+        public void blank(boolean on) { if (mirroring) screen.blank(on); }
         public void volume(float db) { onVolume(db); }
     };
 

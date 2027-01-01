@@ -11,6 +11,7 @@ import java.util.*;
 
 /** Plays the sender's part, to test the receiver without a Mac's or iPhone's own AirPlay.
  *  Ap2Client HOST PORT video.mp4 [seconds]     HOST "self" starts a receiver without a screen here.
+ *  Ap2Client self 0 modes                      checks a Mac that shows a window, starts black, and changes what it shows.
  *  Ap2Client self 0 resume                     checks that the picture comes back after a phone stopped mirroring to play a video. */
 public final class Ap2Client {
     static int seq;
@@ -83,6 +84,7 @@ public final class Ap2Client {
         et.setDaemon(true);
         et.start();
         if (a[2].equals("resume")) { try { resume(self, host, K); System.exit(0); } catch (Exception e) { e.printStackTrace(); System.exit(1); } }
+        if (a[2].equals("modes")) { try { modes(self, host, K); System.exit(0); } catch (Exception e) { e.printStackTrace(); System.exit(1); } }
         if (a[2].endsWith(".bin")) { mirror(host, a[2], a.length > 3 ? Integer.parseInt(a[3]) : 15, K); System.exit(0); }
         ask("RECORD rtsp://x/1 RTSP/1.0", new byte[0]);
         ask("SETUP rtsp://x/1 RTSP/1.0", BPlist.write(map("streams", new ArrayList<>(Arrays.asList(map("type", 130L, "controlType", 1L, "clientTypeUUID", "A6B27562-B43A-4F2D-B75F-82391E250194"))))));
@@ -147,6 +149,7 @@ public final class Ap2Client {
             public void video(byte[] b, long at, long arrived) { got.add((int) b[5]); }
             public void audio(byte[] b, long at, long arrived, int kind) { }
             public void alive() { }
+            public void blank(boolean on) { }
             public void volume(float db) { }
         };
         long videos = 1L << 33 | 1L << 34 | 1L << 49, all = features();
@@ -166,6 +169,116 @@ public final class Ap2Client {
             }
         }
         System.out.println("RESUMED");
+    }
+
+    static final List<String> calls = Collections.synchronizedList(new ArrayList<>());
+    static void expect(String what, String want) throws Exception {
+        for (int i = 0; i < 20 && !String.join(", ", new ArrayList<>(calls)).equals(want); i++) Thread.sleep(50);
+        Thread.sleep(150);   // nothing may follow
+        String got = String.join(", ", new ArrayList<>(calls));
+        calls.clear();
+        if (!got.equals(want)) throw new IllegalStateException(what + ": " + got + "   wanted: " + want);
+        System.out.println("ok     " + what + ": " + got);
+    }
+    /** One stream of pictures, as a Mac sends it. */
+    static final class Stream {
+        final Socket t; final byte[] key; final long number; long n;
+        Stream(String host, long id, byte[] K) throws Exception {
+            key = Hap.derive(K, "DataStream-Salt" + Long.toUnsignedString(id), "DataStream-Output-Encryption-Key");
+            Map<?, ?> r = stream(map("type", 110L, "streamConnectionID", id));
+            number = (Long) r.get("streamID");
+            t = new Socket(host, ((Long) r.get("dataPort")).intValue());
+        }
+        void size(int w, int h) throws IOException {
+            byte[] sps = {0x27, 0x64, 0, 0x2a}, pps = {0x28, 1}, c = Hap.join(new byte[] {1, 0x64, 0, 0x2a, -1, -31, 0, 4}, sps, new byte[] {1, 0, 2}, pps);
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(128).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0, c.length).put(4, (byte) 1);
+            for (int i : new int[] {16, 40, 56}) b.putFloat(i, w).putFloat(i + 4, h);
+            t.getOutputStream().write(Hap.join(b.array(), c));
+        }
+        /** bytes: of the whole picture as it is sent */
+        void picture(int bytes, boolean first) throws Exception {
+            byte[] p = new byte[bytes - 16];
+            java.nio.ByteBuffer.wrap(p).putInt(p.length - 4).put((byte) (first ? 0x25 : 0x21));
+            byte[] head = java.nio.ByteBuffer.allocate(128).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0, bytes).put(5, (byte) (first ? 0x10 : 0)).array();
+            t.getOutputStream().write(Hap.join(head, Hap.chacha(true, key, Hap.nonce(n++), head, p, 0, p.length)));
+        }
+        void end() throws IOException { ask("TEARDOWN rtsp://x/1 RTSP/1.0", BPlist.write(map("streams", new ArrayList<Object>(Collections.singletonList(map("type", 110L, "streamID", number)))))); }
+    }
+    static void feedback() throws IOException { ask("POST /feedback RTSP/1.0", new byte[0]); }
+
+    /** What a Mac does when it shows a window, and when it changes between a window, an extra screen and its whole screen. */
+    static void modes(Ap2Server self, String host, byte[] K) throws Exception {
+        self.mirrors = new Ap2Mirror.Sink() {
+            public void mirror(boolean on, Runnable hangUp) { calls.add("mirror " + on); }
+            public void size(int sw, int sh, int w, int h) { calls.add("size " + w + "x" + h); }
+            public void video(byte[] b, long at, long arrived) { calls.add("" + b.length); }
+            public void audio(byte[] b, long at, long arrived, int kind) { }
+            public void alive() { }
+            public void blank(boolean on) { calls.add("blank " + on); }
+            public void volume(float db) { }
+        };
+        DatagramSocket clock = new DatagramSocket();
+        clock.setSoTimeout(5000);
+        ask("SETUP rtsp://x/1 RTSP/1.0", BPlist.write(map("isScreenMirroringSession", true, "timingProtocol", "NTP", "osName", "macOS", "timingPort", (long) clock.getLocalPort())));
+
+        Stream a = new Stream(host, 11, K);
+        a.size(1920, 1080);
+        a.picture(484, true);   // the sizes that a Mac sent to the TV on 2027-01-01
+        a.picture(97, false);
+        feedback();
+        expect("starts black", "mirror true, size 1920x1080, 482, 81");   // 14 bytes of header are added to the first, 16 of the seal taken off
+        Thread.sleep(4200);
+        feedback();
+        feedback();
+        expect("stays black", "blank true");
+        a.picture(9000, false);
+        expect("a window is chosen", "8984, blank false");
+        a.picture(484, true);
+        a.size(1280, 720);
+        a.picture(6000, true);
+        Thread.sleep(4200);
+        feedback();
+        expect("the window changes its size", "468, size 1280x720, 5998");
+
+        Stream b = new Stream(host, 12, K);   // the new stream comes before the old one is ended
+        b.size(1920, 1080);
+        b.picture(5000, true);
+        expect("the whole screen instead", "size 1920x1080, 4998");
+        a.picture(7000, false);
+        expect("the old stream is not shown", "");
+        a.end();
+        b.picture(5016, false);
+        expect("the new stream outlives the old one", "5000");
+
+        b.end();   // and here the other way round
+        expect("nothing is shown", "mirror false");
+        DatagramPacket p = new DatagramPacket(new byte[64], 64);
+        clock.setSoTimeout(1);
+        try { while (true) clock.receive(p); } catch (SocketTimeoutException ignored) { }
+        clock.setSoTimeout(5000);
+        clock.receive(p);
+        System.out.println("ok     the clock goes on");
+        Stream c = new Stream(host, 13, K);
+        c.size(1920, 1080);
+        c.picture(484, true);
+        Thread.sleep(4200);
+        feedback();
+        expect("a third stream, black", "mirror true, size 1920x1080, 482, blank true");
+        c.end();
+        expect("nothing is shown again", "mirror false");
+        c = new Stream(host, 15, K);
+        c.size(1920, 1080);
+        c.picture(484, true);
+        Thread.sleep(4200);
+        feedback();
+        expect("black again after an end", "mirror true, size 1920x1080, 482, blank true");
+        Stream d = new Stream(host, 14, K);
+        d.size(1920, 1080);
+        d.picture(5000, true);
+        expect("a fourth one is not", "size 1920x1080, 4998, blank false");
+        ask("TEARDOWN rtsp://x/1 RTSP/1.0", BPlist.write(map("a", 1L)));
+        expect("the end", "mirror false");
+        System.out.println("ALL RIGHT");
     }
 
     /** Sends a recording made by tools/make_replay.swift as a mirroring session. */

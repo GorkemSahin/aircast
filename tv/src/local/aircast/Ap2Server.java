@@ -237,7 +237,7 @@ final class Ap2Server implements Closeable {
             Object in = plist ? BPlist.read(m.body) : null;
             boolean quiet = path.equals("/feedback");
             Ap2Mirror shown = mirror;
-            if (quiet && shown != null) mirrors.alive();
+            if (quiet && shown != null) { mirrors.alive(); shown.check(); }
             if (!quiet) log.line("> " + m.first + " " + m.head + (m.body.length == 0 ? "" : " " + (plist ? BPlist.text(in) : BPlist.text(m.body))));
             Object out = null;
             int code = 200;
@@ -268,9 +268,12 @@ final class Ap2Server implements Closeable {
             }
             else if (f[0].equals("TEARDOWN")) {
                 if (plays == this && !(body.get("streams") instanceof List)) player.stop();
-                boolean picture = !(body.get("streams") instanceof List);
-                if (!picture) for (Object s : (List<?>) body.get("streams")) picture |= s instanceof Map && Long.valueOf(110).equals(((Map<?, ?>) s).get("type"));
-                if (picture && shown != null) { shown.close(); mirror = null; }
+                if (shown == null) { }
+                else if (!(body.get("streams") instanceof List)) { shown.close(); mirror = null; }
+                else for (Object o : (List<?>) body.get("streams")) {
+                    Map<?, ?> s = o instanceof Map ? (Map<?, ?>) o : Collections.emptyMap();
+                    if (Long.valueOf(110).equals(s.get("type"))) shown.endVideo(s.get("streamID") instanceof Number ? ((Number) s.get("streamID")).longValue() : -1);
+                }
             }
             else if (what.equals("POST /command")) { if (m.header("x-apple-streamid") != null) reports = m.header("x-apple-streamid"); command(body); }
             else if (what.equals("GET_PARAMETER ") || f[0].equals("GET_PARAMETER")) {
@@ -343,7 +346,7 @@ final class Ap2Server implements Closeable {
                 long type = s.get("type") instanceof Number ? ((Number) s.get("type")).longValue() : 0;
                 Map<String, Object> r = map("type", type, "streamID", nextStream++);
                 if (type == 130) { reports = String.valueOf(r.get("streamID")); if (Boolean.TRUE.equals(s.get("wantsDedicatedSocket"))) r.put("dataPort", (long) drainTcp("data channel")); }
-                else if (type == 110 && mirror() != null) r.put("dataPort", (long) mirror.video(s));
+                else if (type == 110 && mirror() != null) r.put("dataPort", (long) mirror.video(s, (Long) r.get("streamID")));
                 else if (type == 96 && mirror != null) mirror.audio(s, r);
                 else if (type == 103) { r.put("dataPort", (long) drainTcp("buffered sound")); r.put("controlPort", (long) drainUdp("sound control")); r.put("audioBufferSize", 8388608L); }
                 else { r.put("dataPort", (long) drainUdp("sound")); r.put("controlPort", (long) drainUdp("sound control")); }
@@ -354,10 +357,9 @@ final class Ap2Server implements Closeable {
 
         Ap2Mirror mirror() throws IOException {
             synchronized (stage) {
-                if (mirror == null && mirrors != null) {
-                    take(true);
-                    mirror = new Ap2Mirror(mirrors, log, secret, this::close);
-                }
+                if (mirrors == null) return null;
+                if (mirror == null || !mirror.showing()) take(true);   // something else may have the screen since the last stream ended
+                if (mirror == null) mirror = new Ap2Mirror(mirrors, log, secret, this::close);
                 return mirror;
             }
         }

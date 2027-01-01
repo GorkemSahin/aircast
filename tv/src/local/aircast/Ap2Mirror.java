@@ -27,6 +27,8 @@ final class Ap2Mirror implements Closeable {
         void video(byte[] annexB, long senderUs, long arrivedUs);
         void audio(byte[] b, long senderUs, long arrivedUs, int kind);
         void alive();
+        /** The sender is connected, but sends an empty picture. Comes again with false when there is something to see. */
+        void blank(boolean on);
         /** From -30, almost silent, to 0, full. -144 is muted. */
         void volume(float db);
     }
@@ -39,6 +41,12 @@ final class Ap2Mirror implements Closeable {
     private final List<Thread> threads = new ArrayList<>();
     private volatile boolean closed;
     private boolean on;
+    /** The streams of pictures that the sender has not ended. The last one is shown. */
+    private final List<Picture> pictures = new ArrayList<>();
+    /** Held while a picture goes to the sink, so that two streams cannot mix. */
+    private final Object feed = new Object();
+    /** The sink was told that the picture is empty. Used with feed held. */
+    private boolean blank;
 
     Ap2Mirror(Sink sink, Ap2Server.Log log, byte[] secret, Runnable hangUp) { this.sink = sink; this.log = log; this.secret = secret; this.hangUp = hangUp; }
 
@@ -48,30 +56,115 @@ final class Ap2Mirror implements Closeable {
     private static long micros(long ntp) { return ((ntp >>> 32) - ((ntp >>> 32) >= FROM_1900 ? FROM_1900 : 0)) * 1_000_000 + ((ntp & 0xffffffffL) * 1_000_000 >>> 32); }
 
     private interface Work { void run() throws Exception; }
-    private synchronized void start(String name, Work w) {
+    private synchronized Thread start(String name, Work w) {
         Thread t = new Thread(() -> { try { w.run(); } catch (Exception e) { if (!closed) log.line(name + " ends: " + e); } }, name);
         threads.add(t);
         t.start();
+        return t;
+    }
+    private static void join(Thread t) {
+        if (t != null && t != Thread.currentThread()) try { t.join(4000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
     private synchronized <T extends Closeable> T keep(T c) throws IOException { if (closed) c.close(); open.add(c); return c; }
 
     // ---- the picture ----
 
-    int video(Map<?, ?> stream) throws IOException {
+    /** @param number what we call this stream: see endVideo() */
+    int video(Map<?, ?> stream, long number) throws IOException {
         String id = Long.toUnsignedString(((Number) stream.get("streamConnectionID")).longValue());
         ServerSocket s = keep(new ServerSocket(0));
+        Picture p = new Picture(id, number, s);
         synchronized (this) {   // or it could begin after close() has ended it
             if (closed) throw new IOException("the session is over");
+            pictures.add(p);
             if (!on) { on = true; sink.mirror(true, hangUp); }
+            p.thread = start("mirror", p::run);
         }
-        start("mirror", () -> { try (Socket c = keep(s.accept())) { log.line("mirror connected"); new Picture(id).read(new DataInputStream(new java.io.BufferedInputStream(c.getInputStream(), 1 << 18))); log.line("mirror closed"); } });
         return s.getLocalPort();
+    }
+
+    /** The sender ends one stream of pictures, or all of them if number is less than 0. The session goes on, with its clock and sound:
+     *  a Mac may change from a window to the whole screen, and start the new stream before or after it ends the old one. */
+    void endVideo(long number) {
+        List<Picture> gone = new ArrayList<>();
+        synchronized (this) {
+            for (Picture p : pictures) if (number < 0 || p.number == number) gone.add(p);
+            pictures.removeAll(gone);
+        }
+        for (Picture p : gone) p.close();
+        for (Picture p : gone) join(p.thread);
+        synchronized (this) {
+            log.line("stream " + (number < 0 ? "of every number" : "" + number) + " ended, " + pictures.size() + " left");
+            if (closed || !on || !pictures.isEmpty()) return;
+            on = false;
+            sink.mirror(false, null);
+        }
+        synchronized (feed) { blank = false; }   // what comes next is judged anew
+    }
+
+    /** There is a stream of pictures. */
+    synchronized boolean showing() { return on; }
+    private synchronized boolean last(Picture p) { return !pictures.isEmpty() && pictures.get(pictures.size() - 1) == p; }
+
+    /** Call it now and then. An empty picture is otherwise taken for a failed connection. */
+    void check() {
+        Picture p;
+        synchronized (this) { p = pictures.isEmpty() ? null : pictures.get(pictures.size() - 1); }
+        if (p != null) p.check();
     }
 
     /** One stream of pictures. A phone ends it when an app plays a video, and starts another in the same session: with a new number, so with a new key. */
     private final class Picture {
+        /** A black 1080p picture has 484 bytes, and its repetitions about 97. The smallest real one seen is far above this. */
+        private static final int EMPTY_BYTES = 4000, EMPTY_US = 4_000_000, REPORT_US = 10_000_000;
         private final String id;
-        Picture(String id) { this.id = id; }
+        private final long number;
+        private final ServerSocket door;
+        private volatile Socket line;
+        private volatile Thread thread;
+        Picture(String id, long number, ServerSocket door) { this.id = id; this.number = number; this.door = door; }
+
+        void run() throws Exception {
+            try (Socket c = keep(door.accept())) {
+                line = c;
+                log.line("mirror connected");
+                read(new DataInputStream(new java.io.BufferedInputStream(c.getInputStream(), 1 << 18)));
+            } finally { report(now()); }
+        }
+        void close() {
+            try { door.close(); } catch (IOException ignored) { }
+            Socket c = line;
+            if (c != null) try { c.close(); } catch (IOException ignored) { }
+        }
+
+        // What came, for the log. Without it nobody can tell a black picture from a lost one afterwards.
+        private final int[] kinds = new int[256];
+        private long from, bytes;
+        private int count, biggest, shut;
+        private void report(long now) {
+            if (count > 0) log.line("stream " + number + ": " + count + " pictures in " + (now - from) / 100_000 / 10.0 + " s, " + bytes / 1000 + " kB, the biggest " + biggest + " bytes" + (shut > 0 ? ", " + shut + " DID NOT OPEN" : ""));
+            from = now;
+            bytes = count = biggest = shut = 0;
+        }
+
+        /** Since when nothing but an empty picture came; 0 if there is something to see, or nothing came yet. Used with feed held. */
+        private long emptySince;
+        private boolean began;
+        private void look(int size, boolean key) {
+            if (size >= EMPTY_BYTES) {
+                emptySince = 0;
+                if (blank) { blank = false; log.line("the picture is not empty any more"); sink.blank(false); }
+            } else if ((key || !began) && emptySince == 0) emptySince = now();
+            began = true;
+        }
+        void check() {
+            synchronized (feed) {
+                if (blank || !last(this) || emptySince == 0 || now() - emptySince < EMPTY_US) return;
+                blank = true;
+                log.line("THE PICTURE IS EMPTY: the sender is connected, but shows nothing");
+                sink.blank(true);
+            }
+        }
 
         private byte[] key;
         private boolean headed;   // the header is part of what the seal covers
@@ -100,20 +193,29 @@ final class Ap2Mirror implements Closeable {
                 if (n < 0 || n > 16 << 20) throw new IOException("a picture of " + n + " bytes");
                 byte[] b = new byte[n];
                 in.readFully(b);
-                if (seen++ < 6) log.line("mirror: kind " + kind + ", " + n + " bytes, header " + Hap.hex(head, kind == 1 ? 64 : 24) + (kind == 0 ? "" : ", " + Hap.hex(b, 48)));
+                if (kinds[kind]++ == 0 | seen++ < 6 || kind == 1) log.line("mirror: kind " + kind + ", " + n + " bytes, header " + Hap.hex(head, kind == 1 ? 64 : 24) + (kind == 0 ? "" : ", " + Hap.hex(b, 48)));
                 sink.alive();
+                if (from == 0) from = at;
+                if (at - from > REPORT_US) report(at);
                 long us = micros(h.getLong(8));
                 if (kind == 1) {
-                    sink.size((int) h.getFloat(40), (int) h.getFloat(44), (int) h.getFloat(56), (int) h.getFloat(60));
                     config = config(b);
+                    synchronized (feed) { if (last(this)) sink.size((int) h.getFloat(40), (int) h.getFloat(44), (int) h.getFloat(56), (int) h.getFloat(60)); }
                 } else if (kind == 0) {
                     byte[] p;
+                    count++;
+                    bytes += n;
+                    biggest = Math.max(biggest, n);
                     try { p = open(head, b, sealed); }
-                    catch (GeneralSecurityException e) { if (seen < 20) log.line("picture " + sealed + ": " + e); if (key == null && seen > 60) throw e; sealed++; continue; }
+                    catch (GeneralSecurityException e) { if (shut++ == 0) log.line("picture " + sealed + ": " + e); if (key == null && seen > 60) throw e; sealed++; continue; }
                     sealed++;
                     if (!marks(p)) { log.line("not H.264: " + Hap.hex(p, 24)); continue; }
                     if (config != null) { p = Hap.join(config, p); config = null; }
-                    sink.video(p, us, at);
+                    synchronized (feed) {
+                        if (!last(this)) continue;   // a newer stream has the screen
+                        sink.video(p, us, at);
+                        look(n, head[5] == 0x10);
+                    }
                 }
             }
         }
@@ -255,7 +357,11 @@ final class Ap2Mirror implements Closeable {
             for (Closeable c : open) try { c.close(); } catch (IOException ignored) { }
             all = new ArrayList<>(threads);
         }
-        for (Thread t : all) if (t != Thread.currentThread()) try { t.join(4000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        if (on) sink.mirror(false, null);
+        for (Thread t : all) join(t);
+        synchronized (this) {
+            if (!on) return;
+            on = false;
+            sink.mirror(false, null);
+        }
     }
 }
